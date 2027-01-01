@@ -84,6 +84,7 @@ bool kq256_kquant(int type) noexcept {
 }
 
 bool kq256_use_type(int type, int nt, bool avx2, bool avx512) noexcept {
+    if (avx512 && nt == 1 && (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K)) return true;
     if (!avx2 || nt < 2) return false;
     if (kq256_kquant(type)) return true;
     if (type == GGML_TYPE_Q5_1) return !avx512 || nt >= 3;

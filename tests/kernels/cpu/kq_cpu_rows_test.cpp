@@ -389,6 +389,11 @@ int main(int argc, char** argv) {
         failures += test_rows_type(t, 29, 2304, 50 + (uint32_t) t);
     }
 
+    // Qwen4 expert projections, including the AVX-512VL/VNNI dispatch on capable hosts.
+    failures += test_rows_type(GGML_TYPE_Q5_K, 512, 2048, 510);
+    failures += test_rows_type(GGML_TYPE_Q6_K, 512, 2048, 610);
+    failures += test_rows_type(GGML_TYPE_Q6_K, 2048, 512, 611);
+
     // Plain kq256_gu_rows check on uniform formats
     for (ggml_type t : {GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0})
         failures += test_kq256_gu(t, 25, 512, 300 + (uint32_t) t);
@@ -408,6 +413,9 @@ int main(int argc, char** argv) {
     }
     failures += test_native_dispatch(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_1, 512, 256, glus[0], 440);
     failures += test_native_dispatch(GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, 512, 256, glus[1], 441);
+
+    failures += test_native_dispatch(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, 2048, 512, glus[0], 442);
+    failures += test_native_dispatch(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 2048, 512, glus[0], 443);
 
     std::printf("kq_cpu_rows_test: %d failures\n", failures);
     if (failures != 0) return 1;
