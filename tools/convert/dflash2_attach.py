@@ -197,3 +197,46 @@ def add_dflash2(a, source_record=None) -> None:
     if not m.verify(SECTION) or not m.verify("meta"):
         die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
+
+
+def write_draft_pack(folder: Path, out: Path, source_record) -> None:
+    """--drafter DIR --out PACK: the same payload as --into without copying a 50GB target."""
+    from model_file import ModelFile
+    from model_sections import stage_pack, publish_pack
+    if out.exists():
+        die(f'{out} already exists')
+    src, config = folder / 'model.safetensors', folder / 'config.json'
+    if not src.is_file() or not config.is_file():
+        die(f'{folder}: expected model.safetensors and config.json')
+    cfg = json.loads(config.read_bytes())
+    with contextlib.ExitStack() as stack:
+        if cfg.get('architectures') == ['Qwen4DSpine2DraftModel']:
+            from dspine2_attach import dspine2_record
+            rec = dspine2_record(src, cfg)
+            payload = src
+        else:
+            rec = dflash2_record(src, cfg, 2048, 248320, 40)
+            tmp = stack.enter_context(staged_file(out.parent, '.dflash2-'))
+            write_section(src, rec['tensors'], tmp)
+            rec['bytes'] = tmp.tell()
+            tmp.close()
+            payload = tmp.name
+        section = rec['section']
+        meta = {'sources': [source_record(src)], section: rec}
+        partial, writer = stage_pack(out)
+        try:
+            writer.add_file(section, str(payload))
+            writer.add_bytes('meta', json.dumps(meta, separators=(',', ':')).encode())
+            writer.close()
+            m = ModelFile(str(partial))
+            if section == 'dspine2' and m.sections[section][2].hex() != rec['sha256']:
+                die(f'{src}: section digest changed during conversion')
+            if not m.verify(section) or not m.verify('meta'):
+                die('draft pack verification failed')
+        except BaseException:
+            with contextlib.suppress(OSError):
+                writer.f.close()
+            partial.unlink(missing_ok=True)
+            raise
+        publish_pack(partial, out, force=False)
+    print(f'done: {out}: {section}, {len(rec["tensors"])} tensors')

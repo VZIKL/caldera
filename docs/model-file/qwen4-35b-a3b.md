@@ -97,6 +97,23 @@ once at load and never by window size.
 
 How each stage rounds and what it costs in quality: [precision](../precision/qwen4-35b-a3b.md).
 
+## Separate draft packs
+
+To package a draft without copying the target, point `DIR` at its `config.json` and `model.safetensors`:
+
+```sh
+python tools/convert/convert.py --drafter DIR --out draft.caldera
+```
+
+The output must be a new file. It contains only `meta` and one draft section, not a runnable target.
+DFlash 2 uses the same Q8_0 projections as the embedded section. The experimental `dspine2` section preserves the
+original `tencent/Qwen4-35B-A3B-DSpine2-b8` safetensors bytes and checks their SHA-256 against the supported release.
+Loading a separate pack or using DSpine2 requires a compatible engine build.
+
+To append instead, use `--drafter DIR --into COPY.caldera --undo-dir NEW_DIR` on a copy of the target.
+DSpine2 requires a Q6_K or Q8_0 output head. Keep the undo directory to reverse the append with
+`--roll-back --into COPY.caldera --undo-dir NEW_DIR`.
+
 ## Qwen4-35B-A3B EXL3 pack
 
 From an ExLlamaV3 checkpoint ([Qwen4-35B-A3B-exl3](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3), one branch per bitrate),

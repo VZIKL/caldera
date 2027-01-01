@@ -8,7 +8,8 @@
         [--dense-q6k] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.caldera --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --dspark FILE --into PACK.caldera --undo-dir DIR
-    python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.caldera --undo-dir DIR
+    python3 tools/convert/convert.py --drafter DRAFT_DIR --out DRAFT.caldera
+    python3 tools/convert/convert.py --drafter DRAFT_DIR --into QWEN4EXP_PACK.caldera --undo-dir DIR
     python3 tools/convert/convert.py --dmtp DMTP_DIR --into QWEN4EXP_PACK.caldera --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.caldera --checkpoint DIR --out MODEL.caldera [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
@@ -1984,8 +1985,8 @@ def main():
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
-                    "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
-                         "that section in place of PACK's")
+                    "Tencent DSpine2-b8 (original weights) or DFlash 2 (projections rounded to Q8_0); with --out alone: "
+                    "a separate Qwen4-35B-A3B draft pack; with --splice PACK and --out: replace PACK's DFlash 2 section")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
@@ -2002,6 +2003,14 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.drafter and not (a.checkpoint or a.gguf or a.splice or a.exl3):
+        allowed = {'drafter', 'into', 'undo_dir'} if a.into else {'drafter', 'out'}
+        if any(k not in allowed and v != ap.get_default(k) for k, v in vars(a).items()):
+            ap.error("a draft pack takes --drafter DIR and either --out PACK or --into PACK --undo-dir DIR")
+        if a.out:
+            from dflash2_attach import write_draft_pack
+            write_draft_pack(Path(a.drafter), Path(a.out), source_record)
+            return
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
@@ -2061,8 +2070,14 @@ def main():
         if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
             ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp or --roll-back, and nothing else")
         if a.drafter:
-            from dflash2_attach import add_dflash2
-            add_dflash2(a, source_record)
+            config = Path(a.drafter) / "config.json"
+            cfg = json.loads(config.read_bytes()) if config.is_file() else {}
+            if cfg.get("architectures") == ["Qwen4DSpine2DraftModel"]:
+                from dspine2_attach import add_dspine2
+                add_dspine2(a, cfg, source_record)
+            else:
+                from dflash2_attach import add_dflash2
+                add_dflash2(a, source_record)
         elif a.dmtp:
             from dmtp_attach import add_dmtp
             add_dmtp(a, source_record)
