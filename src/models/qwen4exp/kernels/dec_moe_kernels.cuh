@@ -1,6 +1,7 @@
 #include "basalt/kernels/doorbell.cuh"
 // src/models/qwen4exp/kernels/dec_moe_kernels.cuh - the decode MoE tail's route, stage, wait and test kernels (one TU: dec_moe.cu), on dec_moe.cuh's device code.
 #pragma once
+#include "route_row.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -8,17 +9,26 @@ namespace {
 // Block 0 plans CUDA0's groups and publishes the ring's header; the other blocks quantize the FFN input (256 values
 // each) into the device q8_1 rows and, for the tiers that need them, into mapped memory.  The last block to finish
 // rings both doorbells.  Mode 1 keeps only the plan and the device rows, mode 2 only the ring (DmRouteArgs::mode).
-__global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
+template<int Top8> // -1: precomputed IDs, 0/1: raw/normalized selected probabilities
+__global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a, const float* logits, int32_t* ids, float* weights) {
     __shared__ int32_t s_ids[kDmCap], s_kind[kDmCap], s_first[kDmCap], s_cnt[kDmCap], s_gstart[kDmCap];
     __shared__ int32_t s_gidx[kDmCap];
     __shared__ __align__(16) int32_t s_pos[kDmCap];
     __shared__ int32_t s_ncpu, s_npeer, s_ng, s_ne, s_nx[kDmMaxX];
     if (a.sh_gw != nullptr) pdl_trigger();   // the next kernel may start (only weights before its wait)
-    const int tid = threadIdx.x, n = a.n_tok * a.k;
+    const int tid = threadIdx.x;
+    // Only CTA 0 consumes the picks. Other CTAs prepare the rows without waiting on CTA 0.
+    const int n = Top8 >= 0 && blockIdx.x != 0 ? 0 : a.n_tok * a.k;
     pdl_wait();   // DEC_PDL2: launched during the router's tail
     if (tid == 0) { s_ncpu = 0; s_npeer = 0; }
     if (tid < kDmMaxX) s_nx[tid] = 0;
-    if (tid < n) s_ids[tid] = a.ids[tid];
+    if constexpr (Top8 >= 0) {
+        const int t = tid / 32, lane = tid % 32;
+        if (blockIdx.x == 0 && t < a.n_tok) {
+            const int e = router_detail::route_row<8, 8, Top8 == 1>(logits + 256*t, ids + 8*t, weights + 8*t, lane);
+            if (lane < 8) s_ids[8*t + lane] = e;
+        }
+    } else if (tid < n) s_ids[tid] = a.ids[tid];
     __syncthreads();
     if (tid < n) {
         const int32_t e = s_ids[tid];
@@ -26,10 +36,10 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         // one entry per token (at most the window rows; the persistent kernels run a longer group as tiles)
         bool ok = e >= 0 && e < a.n_expert;
         for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
-        s_kind[tid] = ok ? dm_tier(a, e) : -1;
+        s_kind[tid] = Top8 >= 0 ? (ok && a.res0[e] >= 0 ? 0 : -1) : (ok ? dm_tier(a, e) : -1);
     }
     __syncthreads();
-    if (a.peer_cap > 0) {   // the peer's groups past peer_cap (distinct ids in routing order) go to the CPU pool
+    if (Top8 < 0 && a.peer_cap > 0) {   // the peer's groups past peer_cap (distinct ids in routing order) go to the CPU pool
         __shared__ int32_t s_pf[kDmCap];
         int first = tid;
         const bool pe = tid < n && s_kind[tid] == 2;
@@ -53,7 +63,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     __syncthreads();
     int npeers = s_npeer;   // every peer's entries
     for (int q = 0; q < a.n_x; ++q) npeers += s_nx[q];
-    const bool plan = a.mode != 2, pub = a.mode != 1;
+    const bool plan = Top8 >= 0 || a.mode != 2, pub = Top8 >= 0 || a.mode != 1;
     if (blockIdx.x == 0 && !plan) {   // the ring's header only
         if (tid < n) {
             a.ring_m->ids[tid] = s_ids[tid];
@@ -130,13 +140,14 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         if (i < nv) {   // n_embd is a multiple of 256: whole warps
             const float xi = a.x[i];
             if (plan || ((npeers > 0 || a.rows) && !a.xh)) q8_1_store(xi, (block_q8_1*) xq, i);
-            if (pub && s_ncpu > 0) a.x_m[i] = xi;
+            // The solo path always fills its mapped slot, even when no CPU expert needs it.
+            if (pub && (Top8 >= 0 || s_ncpu > 0)) a.x_m[i] = xi;
             // the peers' f16 rows: the first eight values of a 16-value group write its pairs (v_j, v_{j+8})
-            if (pub && a.xh && (npeers > 0 || a.rows) && (i & 15) < 8)
+            if (Top8 < 0 && pub && a.xh && (npeers > 0 || a.rows) && (i & 15) < 8)
                 ((uint32_t*) a.xh_m)[(i >> 4) * 8 + (i & 7)] =
                     pack_half2(xi, a.x[i + 8]);
         }
-        if (plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
+        if (Top8 < 0 && plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
             __shared__ float s_gp[kDmThreads / 32];
             float pr = 0.0f;
             if (i < nv) pr = __fmul_rn(a.x[i], __uint_as_float((uint32_t) a.sh_gw[i % a.n_embd] << 16));
@@ -150,7 +161,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
                 a.sh_part[blockIdx.x - 1] = gs;
             }
         }
-        if (pub && !a.xh && (npeers > 0 || a.rows)) {
+        if (Top8 < 0 && pub && !a.xh && (npeers > 0 || a.rows)) {
             __syncthreads();
             // this block's 8 q8_1 blocks (288 bytes) to mapped memory, 16 bytes per thread
             const long long b0 = (long long) (blockIdx.x - 1) * (kDmThreads / 32);
@@ -162,7 +173,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         }
     }
     if (!pub) return;
-    if (blockIdx.x == 0 || s_ncpu > 0 || npeers > 0 || a.rows) __threadfence_system();
+    if (Top8 >= 0 || blockIdx.x == 0 || s_ncpu > 0 || npeers > 0 || a.rows) __threadfence_system();
     __syncthreads();
     if (tid == 0) {
         const unsigned int arrived = atomicAdd(a.ctr, 1u) + 1u;

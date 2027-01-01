@@ -91,6 +91,9 @@ struct DmRouteArgs {
 /// Blocks dec_moe_route launches for `n_tok` rows (the arrival counter advances by this much).
 int dec_moe_route_blocks(int n_tok, int n_embd);
 void dec_moe_route(const DmRouteArgs& a, void* stream);
+#if defined(BASALT_BACKEND_HIP)
+void dec_moe_route_top8(const DmRouteArgs& a, const float* logits, int32_t* ids, float* weights, bool norm, void* stream);
+#endif
 
 /// DEC_GLUE & 1: CUDA0's grouped gate/up, SwiGLU and down launches (native_expert_grouped's DEC_GU2=2
 /// chain, the same bits) with the route's VRAM plan built inside the gate/up launch: every block groups the entries

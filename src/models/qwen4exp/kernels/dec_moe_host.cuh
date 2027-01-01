@@ -12,9 +12,23 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
     }
     const int blocks = (a.mode == 1 && a.xq == nullptr && a.sh_gw == nullptr) ? 1 : dec_moe_route_blocks(a.n_tok, a.n_embd);
     const dim3 grid((unsigned) blocks);
-    dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    dm_route_kernel<-1><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a, nullptr, nullptr, nullptr);
     check("dec_moe_route");
 }
+
+#if defined(BASALT_BACKEND_HIP)
+void dec_moe_route_top8(const DmRouteArgs& a, const float* logits, int32_t* ids, float* weights, bool norm, void* stream) {
+    using router_detail::valid;
+    if (!stream || a.mode != 0 || a.n_tok < 1 || a.n_tok > 8 || a.n_expert != 256 || a.k != 8 || a.n_embd != 2048 ||
+        a.res1 || a.n_x || a.xh || a.rows || a.sh_gw || a.peer_cap || !a.x_m || !a.xq || a.ids != ids ||
+        !valid(logits, a.n_tok * 256 * 4) || !valid(ids, a.n_tok * 8 * 4) || !valid(weights, a.n_tok * 8 * 4))
+        throw std::invalid_argument("invalid solo top8 route");
+    const dim3 grid(dec_moe_route_blocks(a.n_tok, a.n_embd));
+    if (norm) dm_route_kernel<1><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a, logits, ids, weights);
+    else dm_route_kernel<0><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a, logits, ids, weights);
+    check("dec_moe_route_top8");
+}
+#endif
 
 bool dec_moe_glue_ok(const NativeExpertLayout& L) {
     bool tg = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
