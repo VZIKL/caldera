@@ -5,6 +5,7 @@ import collections
 import contextlib
 import ctypes
 import inspect
+import struct
 import subprocess
 import threading
 import time
@@ -33,6 +34,36 @@ from serve.config import more_samplers_on
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
+
+
+def repeated_thinking_tokens(ids: list[int]) -> int:
+    """Count recent tokens covered by exact 32-token spans seen at least three times, overlaps counted once."""
+    width = 32
+    # Pack once: byte slices preserve full token IDs without allocating thousands of Python tuples.
+    buf = struct.pack(f"<{len(ids)}I", *ids)
+    grams = [buf[4 * i:4 * (i + width)] for i in range(len(ids) - width + 1)]
+    counts = collections.Counter(grams)
+    covered = 0
+    end = max(0, len(ids) - 2048)
+    for i in range(max(0, end - width + 1), len(grams)):  # include spans crossing the window start
+        if counts[grams[i]] >= 3:
+            covered += i + width - max(i, end)
+            end = i + width
+    return covered
+
+
+def thinking_loop_reason(ids: list[int]) -> str:
+    """Inspect one thinking block at a clean boundary, never the visible answer."""
+    tail = ids[-512:]
+    if len(tail) == 512:
+        for period in range(1, 33):
+            if tail[0] == tail[period] and tail[period:] == tail[:-period]:
+                return f"period {period} over 512 tokens"
+    if len(ids) >= 2048:
+        covered = repeated_thinking_tokens(ids)
+        if covered >= 1024:
+            return f"repeated passages cover {covered}/2048 tokens"
+    return ""
 
 
 def meminfo_mib(field: str) -> int | None:
@@ -288,6 +319,7 @@ class Service:
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
+        self.thinking_loop_passages = False              # only scan repeated passages when explicitly enabled
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
@@ -1973,7 +2005,8 @@ class Service:
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
-                        looped = False                  # the wrap is for a repeated token or code-block limit, not the budget
+                        think_start, check_at = 0, 512  # offsets into this pass, never across an answer or tool call
+                        looped = False                  # the wrap is for a loop or code-block limit, not the budget
                         loop_reason = ""                # human-readable reason for the loop/stagnation wrap log line
                         reopened = False                # the wrap is for a second thinking block: write a forced call
                         asked = False                   # the wrap is the client's answer now
@@ -2100,6 +2133,13 @@ class Service:
                                     think_fence_carry = rem_f[-2:] if rem_f.endswith("`") else ""
                                     if (think_fences // 2) >= self.thinking_max_codeblocks and (think_fences % 2) == 0:
                                         think_stagnated = f"completed {think_fences // 2} code blocks"
+                                if self.thinking_loop_passages:
+                                    if state0 != "reasoning" or parser.state != "reasoning":
+                                        think_start, check_at = len(seg), len(seg) + 512
+                                    elif len(seg) >= check_at and not parser.buf and not detok.pending():
+                                        check_at = len(seg) + 512
+                                        recent = seg[max(think_start, len(seg) - 8192):]
+                                        think_stagnated = think_stagnated or thinking_loop_reason(recent)
                                 if (((self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens) or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
