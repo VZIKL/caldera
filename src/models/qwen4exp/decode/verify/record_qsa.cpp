@@ -1,3 +1,4 @@
+#include "qsa_banks.hpp"
 #include "common.hpp"
 #include "basalt/core/diag.hpp"
 #include "record.hpp"
@@ -33,6 +34,13 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const QsaState& st = ss.qsa_states[qi];
     // Preserve the indexer scores of every candidate until verification chooses the last kept row.
     float* block_scores = v_.ds_scores_ && qi >= 5 ? v_.ds_scores_ + (qi - 5) * 8 * v_.max_blocks_ : v_.scores_;
+    // Solo HIP records selection before attention on the same stream; reuse its temporary buffer.
+    auto select_solo = [&] {
+        if (!v_.ds_scores_ || v_.all_resident_ || !v_.ar_off_ || s.idx_block!=4 ||
+            !split_select(block_scores,v_.step_,n,v_.max_blocks_,v_.max_blocks_,v_.cap_,v_.sel_,
+                          v_.attn_scratch_,n*v_.attn_scratch_floats_*sizeof(float),cs))
+            qsa_block_topk(block_scores,v_.step_,n,v_.max_blocks_,v_.cap_,s,v_.sel_,cs);
+    };
     const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                     *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
                     *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
@@ -133,7 +141,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_block_topk(block_scores, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
         } else {
             qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_, s, block_scores, cs, -1, block_scores == v_.scores_);
-            qsa_block_topk(block_scores, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+            select_solo();
         }
 #else
         {
@@ -365,8 +373,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                              v_.max_blocks_, s, block_scores, cs, -1, block_scores == v_.scores_);
         }
         PdlScope pt(pdl);   // after the scores kernel
-        qsa_block_topk(block_scores, v_.step_, n, v_.max_blocks_, v_.cap_, s,
-                       v_.sel_, cs);
+        select_solo();
     }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)

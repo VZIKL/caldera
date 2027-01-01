@@ -1,3 +1,4 @@
+#include "qsa_split.hpp"
 // src/models/qwen4exp/kernels/qsa_select.cu - see include/basalt/models/qwen4exp/kernels/qsa_select.hpp.
 #include <cstdlib>
 #include <cstring>
@@ -1388,7 +1389,9 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
             launch_pdl(kernel, grid, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
                        (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         };
-        if (nq == 1) go(block_scores_rg_kernel<1, 0>, g);
+        // gfx1100: all 5..8 queries share a single read of each contiguous pooled key.
+        if (nq > 4 && pooled_stride == IDX_DIM) go(block_scores_rg_kernel<8, 0>, dim3(2*g.x));
+        else if (nq == 1) go(block_scores_rg_kernel<1, 0>, g);
         else if (nq <= 2) go(block_scores_rg_kernel<2, 0>, g);
         else if (nq <= 4) go(block_scores_rg_kernel<4, 0>, g);
         else {   // rows of four queries side by side, the grid's CTAs split between them, reading the same key rows: each
@@ -1587,7 +1590,31 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     return true;
 #endif
 }
+#include "qsa_split.cuh"
+#if defined(BASALT_BACKEND_HIP)
+#include "qsa_split_kv.cuh"
+#else
+namespace split_kv = split_top;
+#endif
 }  // namespace
+
+bool split_select(const float* scores, const int* steps, int rows, int stride, int blocks, int cap,
+                  int* ids, void* scratch, size_t bytes, void* stream) {
+    if (rows<1 || rows>8 || blocks<33793 || blocks>stride || !scratch || uintptr_t(scratch)%alignof(uint2) ||
+        !scores || !ids || cap<=0 || stride>INT32_MAX/rows) return false;
+    if (steps) {
+        using W=split_kv::Work<4>;
+        if (blocks>W::parts*4096 || bytes<rows*sizeof(W)) return false;
+        split_kv::run<4>(scores,steps,rows,stride,cap,ids,static_cast<W*>(scratch),(cudaStream_t) stream);
+    } else {
+        using W=split_top::Work<1>;
+        if (stride!=blocks || blocks>W::parts*4096 || cap>blocks || bytes<rows*sizeof(W)) return false;
+        split_top::run<1>(scores,nullptr,rows,stride,cap,ids,static_cast<W*>(scratch),(cudaStream_t) stream);
+    }
+    auto rc=cudaGetLastError();
+    if (rc!=cudaSuccess) { basalt::log::error("basalt", "split_select: %s",cudaGetErrorString(rc)); std::exit(1); }
+    return true;
+}
 
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                             const QsaShapes& s, int32_t* ids, void* stream) {

@@ -1,3 +1,4 @@
+#include "qsa_banks.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
@@ -224,7 +225,8 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     SessionState* home = ss_;
     if (!bind_session(s, err, fresh)) return false;
     bool ok = refresh_ar(err) && capture_commit(err);
-    for (int T = 1; ok && T <= solo_max_t(); ++T) ok = capture(T, err);
+    if (basalt::kernels::dual_qsa(ds_scores_ != nullptr, all_resident_, n_slots(), max_blocks_) && slots_[0] == home_ss_) { if (ok) ok = warm_graphs(err); }
+    else for (int T = 1; ok && T <= solo_max_t(); ++T) ok = capture(T, err);
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }
     return ok;
@@ -232,8 +234,20 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
 
 bool Verifier::warm_graphs(std::string& err) {
     if (!refresh_ar(err)) return false;
+    const bool dual = basalt::kernels::dual_qsa(ds_scores_ != nullptr, all_resident_, n_slots(), max_blocks_) && slots_[0] == home_ss_;
+    // Slot zero uses a bound view, not its home state. Keep the original two-set VRAM budget.
+    if (dual && ss_ == home_ss_) return true;
     for (int T = 1; T <= solo_max_t(); ++T)
         if (!capture(T, err)) return false;
+    if (dual) {
+        const bool saved = ar_off_;
+        ar_off_ = !saved;
+        bool ok = true;
+        for (int T = 1; ok && T <= solo_max_t(); ++T) ok = capture(T, err);
+        ar_off_ = saved;
+        if (!ok) return false;
+        basalt::log::info("basalt verify", "DSpine2: both QSA graphs ready (%d widths)",solo_max_t());
+    }
     // the batch windows' graphs, one per row count, are captured by their first window (stage_batch), their room made
     // from the expert cache then, so a start holds none of them
     return true;

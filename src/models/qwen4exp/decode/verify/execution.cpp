@@ -1,3 +1,4 @@
+#include "qsa_banks.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "common.hpp"
@@ -126,6 +127,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
         }
     }
+    // With all_resident_ false, both graph banks run the same host-serviced MoE path.
+    if (basalt::kernels::dual_qsa(ds_scores_ != nullptr, all_resident_, n_slots(), max_blocks_) && slots_[0] == home_ss_)
+        ar_off_ = basalt::kernels::split_window(pos0);
     if (!refresh_ar(err) || !capture(T, err) || !capture_commit(err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
