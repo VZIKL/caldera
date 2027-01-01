@@ -2927,7 +2927,6 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
                                          src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
-                                         src/kernels/cpu/kq_avx2.cpp
                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
                                          src/kernels/cpu/exl3_cpu.cpp src/kernels/cpu/exl3_avx2.cpp
                                          src/kernels/cpu/exl3_avx512.cpp
@@ -2957,7 +2956,16 @@ set_source_files_properties(src/kernels/cpu/nvfp4_avx2_vnni.cpp PROPERTIES COMPI
 set_source_files_properties(src/kernels/cpu/nvfp4_avx2_dpbusd.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/mxfp4_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
-set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+if(NOT BASALT_ARM64)
+  foreach(_isa avx2 avx512)
+    add_library(kq_rows_${_isa} OBJECT src/kernels/cpu/kq_avx2.cpp)
+    target_include_directories(kq_rows_${_isa} PRIVATE include)
+    target_compile_options(kq_rows_${_isa} PRIVATE ${_isa_${_isa}_flags} $<$<CXX_COMPILER_ID:Clang>:-ffp-contract=off>)
+    set_target_properties(kq_rows_${_isa} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_sources(kernels_cpu PRIVATE $<TARGET_OBJECTS:kq_rows_${_isa}>)
+  endforeach()
+  target_compile_definitions(kq_rows_avx512 PRIVATE BASALT_KQ_VNNI=1)
+endif()
 # the router lookahead's AVX1 dot (called behind cpu_avx1_ok)
 set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx1_flags}")
 # the EXL3 experts' AVX2 and AVX-512 rows (called behind cpu_avx2_ok / cpu_avx512_ok)
