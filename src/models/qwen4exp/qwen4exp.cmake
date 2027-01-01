@@ -64,6 +64,12 @@ set(_qwen4exp_kernels_cu_srcs
   src/models/qwen4exp/kernels/dspine2.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
 )
+if(BASALT_BACKEND STREQUAL "HIP" AND CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1100")
+  set(_qwen4exp_gfx1100_srcs
+    src/models/qwen4exp/kernels/refill_probe.cu)
+  list(APPEND _qwen4exp_kernels_cu_srcs ${_qwen4exp_gfx1100_srcs})
+  target_compile_definitions(model_qwen4exp PRIVATE BASALT_QWEN4_GFX1100=1)
+endif()
 basalt_mark_hip_sources(${_qwen4exp_kernels_cu_srcs}
   src/models/qwen4exp/kernels/qsa_prompt_attn.cu
   src/models/qwen4exp/kernels/qsa_dec_attn.cu
@@ -73,6 +79,7 @@ basalt_mark_hip_sources(${_qwen4exp_kernels_cu_srcs}
   src/models/qwen4exp/prefill/gemm.cu
   src/models/qwen4exp/prefill/kernels.cu)
 add_library(model_qwen4exp_kernels STATIC
+  ${_qwen4exp_gfx1100_srcs}
   src/models/qwen4exp/kernels/ngram.cpp
   src/models/qwen4exp/kernels/dec_moe.cu
   src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu

@@ -2,6 +2,9 @@
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#if defined(BASALT_QWEN4_GFX1100)
+#include "../kernels/refill_probe.hpp"
+#endif
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -621,6 +624,20 @@ int Engine::init_tiers() {
         return 1;
     }
 
+#if defined(BASALT_QWEN4_GFX1100)
+    if (!multi_gpu && !drive.d.usage.empty() && g.n_layers == 40 && g.n_expert == 256 && ver.stream()) {
+        int original = -1, alternate = -1;
+        const auto start = Clock::now();
+        const auto status = refill_probe::choose(ver.stream(), adapt_stream, original, alternate);
+        if (status != cudaSuccess) {
+            basalt::log::error("basalt serve", "refill calibration: %s", cudaGetErrorString(status));
+            return 1;
+        }
+        basalt::log::info("basalt serve", "refill_probe votes %d %d selected %s in %.2f ms", original, alternate,
+                          alternate >= 2 ? "alternate" : "original",
+                          std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    }
+#endif
     adapt_ev = nullptr;
     if (cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
         basalt::log::error("basalt serve", "cannot create the refill event");
