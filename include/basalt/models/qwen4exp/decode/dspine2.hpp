@@ -27,7 +27,7 @@ public:
     void reset() { end_ = -1; }
     bool commit(bool prompt, int rows, int64_t start, cudaStream_t, std::string&);
     bool draft(int anchor, int64_t pos, int kept, const SessionState&, cudaStream_t, int32_t*, float*, std::string&,
-               const std::function<void()>& after_launch);
+               const std::function<bool()>& before_gdn, const std::function<void()>& after_launch);
 private:
     size_t q6_row_ = 0;
     bool q8_ = false;

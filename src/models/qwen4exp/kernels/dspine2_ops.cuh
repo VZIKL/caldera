@@ -107,22 +107,24 @@ inline void select_prefix(const float* scores, int stride, int n, int* steps, in
     qsa_block_topk(scores, steps, readers, stride, id_stride, qsa_real_shapes(), ids, s, n / 4 + 1);
 }
 
-__device__ __forceinline__ void qk_stage(float* x, const Bf* norm_w, const Bf* scale, int pos) {
+__device__ __forceinline__ void qk_stage(float* x, const Bf* norm_w, const Bf* scale, int pos, unsigned row) {
     int d = threadIdx.x, heads = scale ? 16 : 2;
-    x += blockIdx.x * (scale ? 512 : 256);
+    x += row * (scale ? 512 : 256);
     float a = x[d];
     a *= rsqrtf(reduce(a*a)/256.f+1e-6f) * (1.f+bf(norm_w[d]));
     __shared__ float r[64];
     if (d<64) r[d] = a;
     __syncthreads();
     if (d<64) {
-        float angle = (pos+blockIdx.x/heads) * powf(1.e7f,-float(d%32)/32);
+        float angle = (pos+row/heads) * powf(1.e7f,-float(d%32)/32);
         a = a*cosf(angle) + (d<32 ? -1.f : 1.f)*r[d^32]*sinf(angle);
     }
-    x[d] = scale ? a*(1.f+bf(scale[blockIdx.x%heads*256+d])) : a;
+    x[d] = scale ? a*(1.f+bf(scale[row%heads*256+d])) : a;
 }
-static __global__ void qk(float* x, const Bf* norm_w, const Bf* scale, int pos) {
-    qk_stage(x, norm_w, scale, pos);
+static __global__ void qk_both(float* q, float* k, const Bf* qw, const Bf* scale, const Bf* kw, int pos) {
+    const unsigned row = blockIdx.x;
+    if (row < B*16) qk_stage(q, qw, scale, pos, row);
+    else qk_stage(k, kw, nullptr, pos, row-B*16);
 }
 
 struct Pool {

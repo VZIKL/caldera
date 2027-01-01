@@ -1,3 +1,4 @@
+#include "qsa_split.hpp"
 // Qwen4 DSpine2-b8. Equations: Tencent/DSpine, dspine_mlx/qwen4/drafter.py.
 #include "basalt/models/qwen4exp/decode/dspine2.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
@@ -10,6 +11,10 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "dspine2_ops.cuh"
+#include "dspine_gdn.cuh"
+#include "basalt/kernels/q8_1_fm.cuh"
+#include "basalt/kernels/dp4a.hpp"
+#include "dspine_project.cuh"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -17,6 +22,60 @@
 namespace basalt::core {
 namespace {
 using namespace dspine_ops;
+// Without this rounding boundary clang folds the product into Q8_1's first sum.
+static __device__ __forceinline__ float product309(float x,float y) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__)
+    float v;
+    asm("v_mul_f32 %0, %1, %2" : "=v"(v) : "v"(x), "v"(y));
+    return v;
+#else
+    return __fmul_rn(x, y);
+#endif
+}
+using kernels::Q81Fm;
+static_assert(sizeof(Q81Fm)==36);
+template<bool Gate>
+static __global__ void post309(const float* x, const float* other, Q81Fm* y) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    const float v=Gate?product309(silu(x[i]),other[i]):x[i]+other[i];
+    kernels::q8_1_store_fm(v,y,i/32,i&31);
+}
+// Evaluate the same four chains as native_small_q80_kernel<false>, one wave per row.
+struct W310 {half d; int8_t qs[32];};
+static_assert(sizeof(W310)==34);
+static __global__ void wave310(const W310* w,const Q81Fm* x,float* out){
+    int lane=threadIdx.x%32,row=blockIdx.x*4+threadIdx.x/32,k=2*(lane%4);
+    float sum=0;
+#pragma unroll
+    for(int chain=0;chain<4;chain++){
+        float part=0;
+#pragma unroll
+        for(int j=0;j<4;j++){
+            int b=lane/4+8*chain+32*j;
+            auto& v=w[row*128+b];int a,c;
+            memcpy(&a,v.qs+4*k,4);memcpy(&c,v.qs+4*k+4,4);
+            auto u=reinterpret_cast<const int*>(x[b].qs);
+            int dot=DP4A(a,u[k],0);dot=DP4A(c,u[k+1],dot);
+            float d=__half2float(v.d)*__low2float(x[b].ds);
+            part=j?fmaf(d,float(dot),part):product309(d,float(dot));
+        }
+        sum+=part;
+    }
+#pragma unroll
+    for(int m=16;m;m>>=1)sum+=__shfl_xor_sync(0xffffffff,sum,m,32);
+    if(!lane)out[row]=sum;
+}
+
+#include "dspine_group.cuh"
+static __global__ void tail_norm(const float* x, const Bf* w, float* y) {
+    norm_stage(x,w,y+blockIdx.x*H,H,H,nullptr);
+}
+struct AuxWeights { const Bf* row[5]; };
+static __global__ void aux_norms(const float* tap, AuxWeights w, float* cat) {
+    norm_stage(tap,w.row[blockIdx.x],cat,H,H,nullptr);
+}
+constexpr size_t q8_row = H / 32 * 34;
+static_assert(C * (sizeof(int32_t) + q8_row) <= Dspine2::scratch_bytes);
 // Only the large seven-row projections with 2048 input channels use the Q8 plane kernel.
 int plane_rows(const std::string& name) {
     if (name.ends_with(".mlp.gate_proj.weight") || name.ends_with(".mlp.up_proj.weight")) return 6144;
@@ -24,10 +83,19 @@ int plane_rows(const std::string& name) {
     if (name.ends_with(".gdn_reader.in_proj_z.weight")) return 4096;
     return 0;
 }
+// Native Q8_0, not bit planes: these projections each have a single input row.
+int native_width(const std::string& name) {
+    if (name=="context_proj.weight") return 12288;
+    if (name=="tail_corrector.gate_proj.weight" || name=="tail_corrector.up_proj.weight" ||
+        name=="tail_corrector.down_proj.weight") return 4096;
+    return 0;
+}
+constexpr size_t native_elements = 12288 * 2048 + 4096 * (4096 * 2 + 2048);
 // 10 gate/up, 5 QSA query and 3 GDN z projections. Q8_0 stores 34 bytes per 32 elements.
 constexpr size_t plane_elements = (10 * 6144 + 5 * 8192 + 3 * 4096) * Dspine2::H;
-constexpr size_t upload_limit(bool q8) {
-    return Dspine2::weight_bytes - (q8 ? plane_elements / 32 * (64 - 34) - 18 * 16 : 0);
+size_t upload_limit(bool q8) {
+    const size_t extra = exp_flag("dspine_tail_q8") != 0 ? native_elements / 32 * 30 - 4 * 16 : 0;
+    return Dspine2::weight_bytes - (q8 ? plane_elements / 32 * (64 - 34) - 18 * 16 + extra : 0);
 }
 void check(cudaError_t rc) {
     if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
@@ -54,6 +122,8 @@ bool Dspine2::load(const FileRange& section, const Json& meta, const ModelGeomet
     if (!tensors || tensors->members.size()!=181 || !dflash2_span(tensors->get("bridge.core_ids"),C*8,weight_bytes,off))
         throw std::runtime_error("invalid DSpine2 tensor directory");
     q8_ = exp_flag("dspine_q8") != 0;
+    const bool tail_q8 = q8_ && exp_flag("dspine_tail_q8") != 0;
+    std::vector<Weight*> native;
     std::vector<Weight*> spans;
     weights_.reserve(tensors->members.size());
     size_t elements=0, planes=0;
@@ -80,8 +150,15 @@ bool Dspine2::load(const FileRange& section, const Json& meta, const ModelGeomet
         }
         auto [it,inserted]=weights_.emplace(name,Weight{offset,size/unit,unit,rows});
         if (!inserted) throw std::runtime_error("duplicate DSpine2 tensor: "+name);
+        if (const int in=tail_q8 ? native_width(name) : 0) {
+            const int out=name=="context_proj.weight" || name=="tail_corrector.down_proj.weight" ? H : 4096;
+            if (unit!=2 || shape->count!=2 || shape->items[0].u!=uint64_t(out) || shape->items[1].u!=uint64_t(in))
+                throw std::runtime_error("invalid single-row projection: "+name);
+            native.push_back(&it->second);
+        }
         spans.push_back(&it->second);
     }
+    if (tail_q8 && native.size()!=4) throw std::runtime_error("missing Q8 tail projections");
     if (q8_ && (planes!=18 || elements!=plane_elements)) throw std::runtime_error("invalid DSpine2 planes");
     std::sort(spans.begin(),spans.end(),[](const Weight* a,const Weight* b){return a->offset<b->offset;});
     size_t end=0;
@@ -106,7 +183,7 @@ bool Dspine2::load(const FileRange& section, const Json& meta, const ModelGeomet
         for (Weight* t : spans) {
             if (uploaded>t->offset) throw std::runtime_error("DSpine2 upload overlaps unread tensor");
             const auto* input=bytes.data()+t->offset;
-            if (t->plane_rows) {
+            if (t->plane_rows || std::find(native.begin(),native.end(),t)!=native.end()) {
                 src.resize(t->count);
                 std::memcpy(src.data(),input,t->count*2);
                 t->offset=(uploaded+15)&~size_t(15);
@@ -116,6 +193,16 @@ bool Dspine2::load(const FileRange& section, const Json& meta, const ModelGeomet
                 t->offset=uploaded;
                 std::memmove(bytes.data()+uploaded,input,t->count*t->unit);
                 uploaded+=t->count*t->unit;
+            }
+        }
+        // Compact the tail gate and up matrices into one row range, in the private upload only.
+        if (tail_q8) {
+            auto& g=weights_.at("tail_corrector.gate_proj.weight");
+            auto& n=weights_.at("tail_corrector.h_norm.weight");
+            const auto& u=weights_.at("tail_corrector.up_proj.weight");
+            if (n.count==H && n.unit==2 && g.offset+4096*4096/32*34==n.offset && n.offset+H*2==u.offset) {
+                std::rotate(bytes.begin()+g.offset,bytes.begin()+n.offset,bytes.begin()+u.offset);
+                n.offset=g.offset; g.offset+=H*2;
             }
         }
         if (uploaded>upload_limit(true)) throw std::runtime_error("DSpine2 upload exceeds plan");
@@ -137,14 +224,14 @@ bool Dspine2::load(const FileRange& section, const Json& meta, const ModelGeomet
 
 bool Dspine2::bind(const NativeHead& head,int64_t vocab,int max_t,std::string& err) {
     const bool q6 = head.type()==14 && !head.planes() && head.row_bytes()==H/256*210;
-    if (!native_embed() || !(q6 || (head.planes() && head.type()==8)) || !head.weights() || vocab!=V || max_t>width) {
+    if (!native_embed() || !(q6 || (head.planes() && head.type()==8 && head.row_bytes()==q8_row)) || !head.weights() || vocab!=V || max_t>width) {
         err="dspine2: expected a native embedding, a Q6_K or Q8_0 head and windows <= 8"; return false;
     }
     head_=head.weights();
     q6_row_=q6 ? head.row_bytes() : 0;
-    if (q6) {
+    {
         // Both bridge hops use the same 8192 rows, independent of the request.
-        kernels::gather_rows(static_cast<const uint8_t*>(head_),q6_row_,reinterpret_cast<int32_t*>(work_),C,
+        kernels::gather_rows(static_cast<const uint8_t*>(head_),head.row_bytes(),reinterpret_cast<int32_t*>(work_),C,
                              reinterpret_cast<uint8_t*>(work_+C),nullptr);
         auto rc=cudaStreamSynchronize(nullptr);
         if (rc!=cudaSuccess) { err=cudaGetErrorString(rc); return false; }
@@ -168,12 +255,12 @@ bool Dspine2::commit(bool prompt,int rows,int64_t start,cudaStream_t s,std::stri
 
 bool Dspine2::draft(int anchor,int64_t pos,int kept,const SessionState& ss,cudaStream_t s,
                     int32_t* tokens,float* confidence,std::string& err,
-                    const std::function<void()>& after_launch) try {
+                    const std::function<bool()>& before_gdn, const std::function<void()>& after_launch) try {
     using namespace basalt::kernels;
     if (anchor<0 || anchor>=V || pos!=end_ || pos<1 || pos>ss.qsa_states[0].max_cells || kept<1 || kept>width || !head_)
         throw std::runtime_error("anchor does not follow a committed window");
     const auto* core=reinterpret_cast<const int32_t*>(work_);
-    size_t used=C+C*q6_row_/4; // Bridge ids and optional native Q6_K rows.
+    size_t used=C+C*(q6_row_ ? q6_row_ : q8_row)/4; // Bridge ids and packed rows.
     auto tmp=[&](size_t n) {
         float* a=work_+used;
         used+=(n+63)&~size_t(63);
@@ -190,14 +277,38 @@ bool Dspine2::draft(int anchor,int64_t pos,int kept,const SessionState& ss,cudaS
     auto w=[&](const std::string& name,int n=H) { return reinterpret_cast<const Bf*>(weight(name,n)); };
     auto fp=[&](const std::string& name,int n) { return reinterpret_cast<const float*>(weight(name,n,4)); };
     auto* xq=tmp(B*H);
-    auto linear=[&](const std::string& name,const float* x,float* y,int in,int out,int rows=B) {
+    const bool tail_q8=q8_ && exp_flag("dspine_tail_q8") != 0;
+    auto linear=[&](const std::string& name,const float* x,float* y,int in,int out,int rows=B,const float* history=nullptr) {
         const auto key=name+".weight";
         const auto* matrix=w(key,in*out);
         if (const int plane=q8_ ? plane_rows(key) : 0) {
             if (in!=H || rows!=B || out!=plane) throw std::runtime_error("invalid plane GEMV: "+key);
             native_quantize_q8_1(x,xq,H,B,s);
             q80p_mmvq(matrix,xq,y,H,out,B,s);
+        } else if (const int cols=tail_q8 ? native_width(key) : 0) {
+            if (in!=cols || rows!=1 || native_q8_1_bytes(in,1)>sizeof(float)*B*H)
+                throw std::runtime_error("invalid Q8 single-row GEMV: "+key);
+            native_quantize_q8_1(x,xq,in,1,s);
+            native_mmvq(8,matrix,xq,y,in,out,1,s);
+        } else if (rows==10 && in==2048 && (out==2048 || out==6144)) {
+            static_assert(ld==8*H && H==2048 && B==7);
+            if (!x || !matrix || !y || !history || ((reinterpret_cast<uintptr_t>(x)|reinterpret_cast<uintptr_t>(history))&7u))
+                throw std::invalid_argument("invalid ten-row BF16 buffers");
+            ten_gdn<3,true><<<(out+2)/3,256,0,s>>>(x,in,matrix,y,out,rows,out,history);
+            check(cudaGetLastError());
+        } else if (rows==7 && out==2048 && (in==4096 || in==6144)) {
+            if (!x || !matrix || !y || (reinterpret_cast<uintptr_t>(x)&7u) || (reinterpret_cast<uintptr_t>(matrix)&3u))
+                throw std::invalid_argument("invalid seven-row BF16 buffers");
+            if (in==4096) seven_out<4096,2><<<1024,256,0,s>>>((const float2*)x,(const uint32_t*)matrix,y);
+            else seven_out<6144,2><<<1024,256,0,s>>>((const float2*)x,(const uint32_t*)matrix,y);
+            check(cudaGetLastError());
         } else bf16_gemv_fp32_mmvf_multi(x,in,matrix,y,out,in,out,rows,s);
+    };
+    auto two_bf16=[&](const std::string& u,const std::string& v,const float* input,float* y0,float* y1,int out,int rows=B) {
+        const auto ku=u+".weight", kv=v+".weight";
+        if ((q8_ && (plane_rows(ku) || plane_rows(kv))) || (tail_q8 && (native_width(ku) || native_width(kv))))
+            throw std::runtime_error("expected BF16 projection pair");
+        bf16_gemv_fp32_mmvf_pair(input,H,w(ku,H*out),y0,out,out,w(kv,H*out),y1,out,out,H,rows,s);
     };
     auto rms=[&](const std::string& name,const float* x,float* y,int rows=B,float* mag=nullptr) {
         norm<<<rows,256,0,s>>>(x,w(name+".weight"),y,H,H,mag);
@@ -207,12 +318,23 @@ bool Dspine2::draft(int anchor,int64_t pos,int kept,const SessionState& ss,cudaS
     };
     auto *raw=tmp(H), *h=tmp(B*H), *hn=tmp(B*H), *ctx=tmp(5*H), *cat=tmp(6*H), *mag=tmp(1);
     auto *a=tmp(B*8192), *b=tmp(B*8192), *c=tmp(B*8192), *sub=tmp(B*H), *x=tmp(B*H), *dyn=tmp(B*512);
-    auto *logits=tmp(B*V), *tap=history_+2*ld;
+    auto *tap=history_+2*ld;
     auto *ids=ints(B*K), *prefix=ints(readers*id_stride);
-    if (pos>H) select_prefix(scores_+(kept-1)*blocks_,width*blocks_,pos-local_cells,
-                             ints(readers*kStepCount),prefix,s);
+    // No attention is in flight on s during prefix selection or after the last layer.
+    constexpr size_t att_count=B*16*(H+B);
+    auto *att=tmp(att_count);
+    if (pos>H) {
+        auto* steps=ints(readers*kStepCount);
+        const int n=int(pos)-local_cells;
+        const float* sc=scores_+(kept-1)*blocks_;
+        prefix_steps<<<1,readers,0,s>>>(n,steps);
+        if (!split_select(sc,steps,readers,width*blocks_,n/4+1,id_stride,prefix,att,att_count*sizeof(float),s))
+            qsa_block_topk(sc,steps,readers,width*blocks_,id_stride,qsa_real_shapes(),prefix,s,n/4+1);
+    }
     native_embed()->gather_one(anchor,raw,s);
-    for (int i=0;i<5;++i) rms("aux_fusion.norms."+std::to_string(i),tap+i*H,cat+i*H,1);
+    AuxWeights aux;
+    for (int i=0;i<5;++i) aux.row[i]=w("aux_fusion.norms."+std::to_string(i)+".weight");
+    aux_norms<<<5,256,0,s>>>(tap,aux,cat);
     linear("aux_fusion.down",cat,a,5*H,512,1);
     activate<<<2,256,0,s>>>(a,nullptr);
     linear("aux_fusion.up",a,b,512,H,1);
@@ -230,8 +352,11 @@ bool Dspine2::draft(int anchor,int64_t pos,int kept,const SessionState& ss,cudaS
     linear("context_proj",tap,a,6*H,H,1);
     context<<<40,256,0,s>>>(tap,a,fp("layer_fusion_weights",30),b);
     rms("context_norm",b,ctx,5);
-    auto *keys=tmp((H+B)*512), *vals=tmp((H+B)*512), *att=tmp(B*16*(H+B));
-    auto *emb=tmp(6*16*H), *ein=tmp(B*H), *ten=tmp(10*H), *proj=tmp(10*6144);
+    // Bridge and final logits are consumed after attention, before the next KV gather on s.
+    constexpr int kv_cells=(H+B)*512;
+    static_assert(B*V<=2*kv_cells && 6*C<=2*kv_cells);
+    auto *keys=tmp(2*kv_cells), *vals=keys+kv_cells, *logits=keys;
+    auto *emb=tmp(6*16*H), *ein=tmp(B*H), *proj=tmp(10*6144);
     auto *q=tmp(B*H), *kv=tmp(B*6144), *z=tmp(B*4096), *ga=tmp(B*32), *gb=tmp(B*32);
     auto *mapped=ints(6*16);
     for (int l=0;l<readers;++l) {
@@ -245,10 +370,8 @@ bool Dspine2::draft(int anchor,int64_t pos,int kept,const SessionState& ss,cudaS
         };
         prepare("attn","input_layernorm");
         linear(qa+"q_proj",x,a,H,8192);
-        linear(qa+"k_proj",x,b,H,512);
-        linear(qa+"v_proj",x,c,H,512);
-        qk<<<B*16,256,0,s>>>(a,w(qa+"q_norm.weight",256),w(qa+"q_scale",4096),pos);
-        qk<<<B*2,256,0,s>>>(b,w(qa+"k_norm.weight",256),nullptr,pos);
+        two_bf16(qa+"k_proj",qa+"v_proj",x,b,c,512);
+        qk_both<<<B*18,256,0,s>>>(a,b,w(qa+"q_norm.weight",256),w(qa+"q_scale",4096),w(qa+"k_norm.weight",256),pos);
         const auto& st=ss.qsa_states[5+l];
         if (!st.kv_int8 || st.kv_mode!=0 || st.kv_rot || !st.page_table || !st.k_q || !st.v_q ||
             !st.k_scale || !st.v_scale || st.max_cells!=ss.qsa_states[0].max_cells)
@@ -256,7 +379,7 @@ bool Dspine2::draft(int anchor,int64_t pos,int kept,const SessionState& ss,cudaS
         Pool pool{st.page_table,st.k_q,st.v_q,st.k_scale,st.v_scale};
         int n=std::min<int64_t>(pos,H);
         gather<<<n+B,256,0,s>>>(pool,pos,prefix+l*id_stride,b,c,keys,vals);
-        attention_scores<<<dim3((n+B+7)/8,B*16),256,0,s>>>(a,keys,att,n);
+        grouped_scores<4><<<dim3((n+B+7)/8,B*16/4),256,0,s>>>(a,keys,att,n);
         attend<<<B*16,256,0,s>>>(a,vals,att,fp(qa+"sink_logits",16),b,n);
         linear(qa+"o_proj",b,sub,4096,H);
         linear(qa+"o_adapt_down",sub,a,H,256);
@@ -266,17 +389,16 @@ bool Dspine2::draft(int anchor,int64_t pos,int kept,const SessionState& ss,cudaS
         if (l>=2) {
             auto gp=p+"gdn_reader.";
             bool update=l>2;
-            for (int i=0;i<3;++i) copy(ten+i*H,history_+i*ld+(l==4?7:6)*H);
-            copy(ten+3*H,x,B*H);
-            linear(gp+"q_proj",ten,proj,H,H,10);
+            const float* history=history_+(l==4?7:6)*H;
+            linear(gp+"q_proj",x,proj,H,H,10,history);
             filter4<<<dim3(16,B),128,0,s>>>(proj,w(gp+"conv_q_weight",4*H),H,q);
             linear(gp+"in_proj_z",x,z,H,4096);
             if (update) {
-                linear(gp+"kv_proj",ten,proj,H,6144,10);
+                linear(gp+"kv_proj",x,proj,H,6144,10,history);
                 filter4<<<dim3(48,B),128,0,s>>>(proj,w(gp+"conv_kv_weight",4*6144),6144,kv);
-                linear(gp+"in_proj_a",x,ga,H,32);
-                linear(gp+"in_proj_b",x,gb,H,32);
+                two_bf16(gp+"in_proj_a",gp+"in_proj_b",x,ga,gb,32);
             }
+            if (l==2 && !before_gdn()) return false;
             auto state=ss.gdn_state+(l==4?29:26)*(128*32*128+3*8192);
             recurrence<<<dim3(32,4),128,0,s>>>(state,q,update?kv:nullptr,ga,gb,update?fp(gp+"dt_bias",32):nullptr,
                                                update?fp(gp+"A_log",32):nullptr,a);
@@ -289,14 +411,13 @@ bool Dspine2::draft(int anchor,int64_t pos,int kept,const SessionState& ss,cudaS
             int hop=l-3;
             auto name=[&](std::string key){return "bridge."+key+"."+std::to_string(hop);};
             rms(name("read_norms"),h,hn,6);
-            linear(name("read_gate"),hn,a,H,384,6);
-            linear(name("read_down"),hn,b,H,384,6);
+            two_bf16(name("read_gate"),name("read_down"),hn,a,b,384,6);
             activate<<<9,256,0,s>>>(a,b);
             linear(name("read_up"),a,b,384,H,6);
             add<<<48,256,0,s>>>(hn,b,nullptr,H,fp("bridge.read_res_scales",2)+hop);
             native_quantize_q8_1(hn,xq,H,6,s);
             if (q6_row_) native_mmvq(14,work_+C,xq,logits,H,C,6,s);
-            else for (int i=0; i<6; ++i) q80p_mmvq_rows(head_,core,(uint8_t*)xq+i*64*36,logits+i*C,H,C,s);
+            else q80p_mmvq(work_+C,xq,logits,H,C,6,s);
             vocab_topk_ids(logits,6,C,16,ids,s);
             bridge_ids<<<1,96,0,s>>>(ids,core,mapped);
             native_embed()->gather_dev(mapped,96,emb,s);
@@ -305,15 +426,20 @@ bool Dspine2::draft(int anchor,int64_t pos,int kept,const SessionState& ss,cudaS
             rms(name("state_norms"),h,hn);
             linear("bridge.pfx_q",hn,a,H,512);
             rms(name("emb_norms"),ein,hn);
-            linear("bridge.pfx_k",hn,b,H,512);
-            linear("bridge.pfx_v",hn,c,H,512);
+            two_bf16("bridge.pfx_k","bridge.pfx_v",hn,b,c,512);
             spine<<<dim3(8,B),64,0,s>>>(a,b,c,hn);
             linear(name("write_projs"),hn,sub,512,H);
             write_bridge<<<B,256,0,s>>>(h,sub,fp("bridge.write_scales",2)+hop);
         }
         prepare("mlp","post_attention_layernorm");
-        linear(p+"mlp.gate_proj",x,a,H,6144);
-        linear(p+"mlp.up_proj",x,b,H,6144);
+        if (q8_) {
+            native_quantize_q8_1(x,xq,H,B,s);
+            q80p_mmvq(w(p+"mlp.gate_proj.weight",H*6144),xq,a,H,6144,B,s);
+            q80p_mmvq(w(p+"mlp.up_proj.weight",H*6144),xq,b,H,6144,B,s);
+        } else {
+            linear(p+"mlp.gate_proj",x,a,H,6144);
+            linear(p+"mlp.up_proj",x,b,H,6144);
+        }
         activate<<<B*24,256,0,s>>>(a,b);
         linear(p+"mlp.down_proj",a,sub,6144,H);
         conv2<<<56,256,0,s>>>(sub,dyn,w(p+"mlp_conv.base_kernel",4*H),h,true);
@@ -322,19 +448,48 @@ bool Dspine2::draft(int anchor,int64_t pos,int kept,const SessionState& ss,cudaS
     native_quantize_q8_1(hn,xq,H,B,s);
     if (q6_row_) native_mmvq(14,head_,xq,logits,H,V,B,s);
     else q80p_mmvq(head_,xq,logits,H,V,B,s);
-    vocab_topk_ids(logits,B,V,K,ids,s);
-    rms("tail_corrector.h_norm",hn,h);
+    if (!split_select(logits,nullptr,B,V,V,K,ids,att,att_count*sizeof(float),s))
+        vocab_topk_ids(logits,B,V,K,ids,s);
+    // c is dead after the bridge and has B*8192 floats. Leave space for each next embedding.
+    auto* gate=tail_q8?w("tail_corrector.gate_proj.weight",4096*4096):nullptr;
+    const bool joined=tail_q8 && gate+4096*4096/32*17==w("tail_corrector.up_proj.weight",4096*4096);
+    const auto* tail_down=joined && !q6_row_ && native_mmvq_multi_exact()
+        ? w("tail_corrector.down_proj.weight",4096*H) : nullptr;
+    if (joined) tail_norm<<<B,256,0,s>>>(hn,w("tail_corrector.h_norm.weight"),c);
+    else rms("tail_corrector.h_norm",hn,h);
     auto result=reinterpret_cast<ResultRow*>(tmp(B*2));
     for (int i=0;i<B;++i) {
         if (i) native_embed()->gather_dev(&result[i-1].id,1,raw,s);
-        copy(cat,h+i*H);
-        rms("tail_corrector.embed_norm",raw,cat+H,1);
-        linear("tail_corrector.gate_proj",cat,a,4096,4096,1);
-        linear("tail_corrector.up_proj",cat,b,4096,4096,1);
-        activate<<<16,256,0,s>>>(a,b);
-        linear("tail_corrector.down_proj",a,b,4096,H,1);
-        add<<<8,256,0,s>>>(b,hn+i*H,nullptr,H,nullptr);
-        native_quantize_q8_1(b,xq,H,1,s);
+        if (joined) {
+            auto* input=c+i*2*H;
+            rms("tail_corrector.embed_norm",raw,input+H,1);
+            native_quantize_q8_1(input,xq,2*H,1,s);
+            if (tail_down) {
+                auto* qx=reinterpret_cast<Q81Fm*>(xq);
+                wave310<<<2048,128,0,s>>>(reinterpret_cast<const W310*>(gate),qx,a);
+                check(cudaGetLastError());
+                post309<true><<<16,256,0,s>>>(a,a+4096,qx);
+                check(cudaGetLastError());
+                wave310<<<512,128,0,s>>>(reinterpret_cast<const W310*>(tail_down),qx,b);
+                check(cudaGetLastError());
+                post309<false><<<8,256,0,s>>>(b,hn+i*H,qx);
+                check(cudaGetLastError());
+            } else {
+                native_mmvq(8,gate,xq,a,2*H,8192,1,s);
+                activate<<<16,256,0,s>>>(a,a+4096);
+            }
+        } else {
+            copy(cat,h+i*H);
+            rms("tail_corrector.embed_norm",raw,cat+H,1);
+            linear("tail_corrector.gate_proj",cat,a,4096,4096,1);
+            linear("tail_corrector.up_proj",cat,b,4096,4096,1);
+            activate<<<16,256,0,s>>>(a,b);
+        }
+        if (!tail_down) {
+            linear("tail_corrector.down_proj",a,b,4096,H,1);
+            add<<<8,256,0,s>>>(b,hn+i*H,nullptr,H,nullptr);
+            native_quantize_q8_1(b,xq,H,1,s);
+        }
         if (q6_row_) native_q6_k_mmvq_rows(head_,ids+i*K,xq,logits,H,K,s);
         else q80p_mmvq_rows(head_,ids+i*K,xq,logits,H,K,s);
         pick<<<1,256,0,s>>>(ids+i*K,logits,result+i);

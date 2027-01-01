@@ -240,11 +240,11 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     std::string e;
     solo_n_ = 0;
     if (dspine2.on()) {
-        // Unlike DFlash2 the draft reads the target recurrence, so the commit cannot overlap it.
+        // Submit now; only the first GDN reader needs the committed recurrence.
         if (!ver.commit_flush(e)) return {Status::Error, e};
         if (solo_hook_ != nullptr) (*solo_hook_)();
         if (!dspine2.draft(anchor, pos, solo_kept_, ss, ver.stream(), solo_draft_, solo_conf_, e,
-                           [this] { rank_ahead(); })) return {Status::Error, e};
+                           [this, &e] { return ver.wait_commit(e); }, [this] { rank_ahead(); })) return {Status::Error, e};
         solo_n_ = 7;
         return {};
     }
