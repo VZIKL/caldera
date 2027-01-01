@@ -719,6 +719,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
 // neighbours at a time.  The cells are emitted ascending in the order (warp, row, lane): warp w holds the `per` rows
 // of 32 consecutive blocks from block w * 32 * per.  block_topk_kernel's selection rule (radix threshold, ties to the
 // lowest index): identical ids.
+template <int Cells>
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                int64_t cap, int32_t* __restrict__ ids) {
@@ -726,8 +727,11 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
-    const int32_t* st = steps + qi * kStepCount;
-    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    // For a dense vocabulary each score represents one id and every row has the same width.
+    const int32_t* st = Cells == 1 ? nullptr : steps + qi * kStepCount;
+    const int64_t n_kv = Cells == 1 ? max_blocks : st[kStepNKv];
+    const int64_t n_bid = Cells == 1 ? max_blocks : st[kStepNBid];
+    const int64_t width = Cells == 1 ? cap : st[kStepWidth];
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (n_kv <= width) {
@@ -735,9 +739,9 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         return;
     }
     const float* sc = scores + qi * max_blocks;
-    const int64_t nb = n_bid + 1;
+    const int64_t nb = n_bid + (Cells != 1);
     const int64_t per = (nb + TK_T - 1) / TK_T;       // rows of 32 blocks per warp
-    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? Cells : (int) (n_kv - n_bid * Cells); };
     uint32_t prefix = 0;
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -767,6 +771,9 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
     const int eq_budget = (int) (width - above);      // cells equal to thr that fit, lowest index first
     const int64_t w0 = (int64_t) warp * 32 * per;
     int gt = 0, eq = 0;
+#if defined(__gfx1100__)
+#pragma unroll 8
+#endif
     for (int64_t b = w0 + lane; b < nb && b < w0 + 32 * per; b += 32) {
         const int w = weight(b);
         if (w == 0) continue;
@@ -816,7 +823,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
             if (lane >= o) ps += y;
         }
         int32_t* dst = out + run_sel + ps - my_sel;
-        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
+        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * Cells + c);
         run_eq += __shfl_sync(0xffffffffu, pe, 31);
         run_sel += __shfl_sync(0xffffffffu, ps, 31);
     }
@@ -1587,6 +1594,16 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
     return topk_cluster_launch(scores, steps, nq, max_blocks, cap, s, ids, stream);
 }
 
+void vocab_topk_ids(const float* scores, int rows, int vocab, int k, int32_t* ids, void* stream) {
+    if (rows <= 0 || vocab < k || k <= 0 || !scores || !ids) {
+        basalt::log::error("basalt", "vocab_topk_ids: invalid arguments");
+        std::exit(1);
+    }
+    block_topk_wide_kernel<1><<<rows, TK_T, 0, (cudaStream_t) stream>>>(scores, nullptr, vocab, k, ids);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "vocab_topk_ids: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else the same threads reading
@@ -1606,7 +1623,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         std::exit(1);
     }
     if (reach > fit)   // past the register kernel's reach
-        block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        block_topk_wide_kernel<R><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     else
     if (reach <= (int64_t) TK_T * TK_PER)
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);

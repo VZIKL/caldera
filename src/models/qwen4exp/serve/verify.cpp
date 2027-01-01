@@ -172,6 +172,7 @@ int Engine::init_verify() {
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(&native_head, n_vocab, err)) ||
+        (dspine2.on() && !dspine2.bind(native_head, n_vocab, ver.max_t(), err)) ||
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
@@ -187,6 +188,13 @@ int Engine::init_verify() {
     if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
         ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
         sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+    }
+    if (dspine2.on()) {
+        const std::vector<int> layers{19, 23, 27, 31, 35, 39, 33, 37};
+        ver.set_dspine2_scores(dspine2.scores());
+        ver.set_dflash2_taps(dspine2.taps(false), dspine2.ld, layers);
+        sp.set_dflash2_taps(dspine2.taps(true), dspine2.ld, 3, layers);
+        basalt::log::info("basalt serve", "DSpine2-b8: 7 greedy proposals, target QSA and GDN state");
     }
     if (dm_on) {   // the DMTP drafter's taps take the same wiring (the two block drafters never load together)
         ver.set_dmtp_taps(dmtp.taps(0), dmtp.tap_ld(), dmtp.config().targets);

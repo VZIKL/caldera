@@ -6,6 +6,7 @@
 #include "dense_i8.hpp"
 #include "helpers.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/decode/dspine2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -23,6 +24,7 @@ struct Context {
     std::string* ppl_out = nullptr;
     std::vector<basalt::program::GpuCard>* chosen_cards = nullptr;
     basalt::core::ModelSources* srcs = nullptr;
+    const basalt::core::Json* draft_meta = nullptr;
     basalt::core::ModelFile* model_file = nullptr;
     const basalt::core::PackFiles* pack_files = nullptr;
     const basalt::core::ExpertFiles* expert_files = nullptr;
@@ -84,6 +86,7 @@ struct Context {
     const bool* df_on = nullptr;
     uint64_t window_arena_planned = 0;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     uint64_t pin_map_bytes = 0;          ///< per-card device page tables for portable pinned host memory
+    basalt::core::Dspine2* dspine2 = nullptr;
     basalt::core::DmtpDrafter* dmtp = nullptr;
     const bool* dm_on = nullptr;
     const basalt::core::QsaState *const* mtp_kv = nullptr;

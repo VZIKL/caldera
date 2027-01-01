@@ -77,7 +77,7 @@ int Session::batch_capacity() const {
 }
 int Session::max_window() const {
     if (e_.solo() || (solo_win_ && (e_.turns || (e_.slots_running_ <= 1 && !e_.read_others_))))
-        return e_.mtp_on || e_.df_on
+        return e_.mtp_on || e_.df_on || e_.dspine2.on()
                    ? std::min(e_.S, e_.mtp_on ? basalt::kernels::kVerifySegMaxT : e_.ver.solo_max_t())
                    : 1;
     return e_.batch_spec ? std::min(e_.S, basalt::kernels::kVerifySegMaxT) : 1;
@@ -452,8 +452,8 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int Session::own_window(const float* chance, int n) const {
-    const int cap = (e_.df_on || e_.dm_on) ? e_.S : e_.S_mtp;
-    if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
+    const int cap = (e_.df_on || e_.dm_on || e_.dspine2.on()) ? e_.S : e_.S_mtp;
+    if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on && !e_.dspine2.on()) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
     // DMTP has already paid for both T1 and the parallel block. Keep more of

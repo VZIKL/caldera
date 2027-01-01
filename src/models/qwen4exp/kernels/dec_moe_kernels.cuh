@@ -10,7 +10,8 @@ namespace {
 // rings both doorbells.  Mode 1 keeps only the plan and the device rows, mode 2 only the ring (DmRouteArgs::mode).
 __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     __shared__ int32_t s_ids[kDmCap], s_kind[kDmCap], s_first[kDmCap], s_cnt[kDmCap], s_gstart[kDmCap];
-    __shared__ int32_t s_gidx[kDmCap], s_pos[kDmCap];
+    __shared__ int32_t s_gidx[kDmCap];
+    __shared__ __align__(16) int32_t s_pos[kDmCap];
     __shared__ int32_t s_ncpu, s_npeer, s_ng, s_ne, s_nx[kDmMaxX];
     if (a.sh_gw != nullptr) pdl_trigger();   // the next kernel may start (only weights before its wait)
     const int tid = threadIdx.x, n = a.n_tok * a.k;
@@ -76,7 +77,17 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         dm_xring_headers(a, s_ids, s_kind, n, tid, s_nx, ne, s_ncpu);
     } else if (blockIdx.x == 0) {
         DmPlan* p = a.plan;
+#if defined(__gfx1100__)
+        static_assert(kDmThreads == kDmCap);
+        // Reuse the position scratch for the padded VRAM keys until the scan's closing barrier.
+        s_pos[tid] = tid < n && s_kind[tid] == 0 ? s_ids[tid] : -1;
+        __syncthreads();
+        int first, rank;
+        dm_group_keys(s_pos, n, tid, s_first, s_cnt, s_gstart, s_gidx, p->start, &s_ng, &s_ne, first, rank);
+        if (tid < n && s_kind[tid] == 0) s_pos[tid] = s_gstart[first] + rank;
+#else
         dm_group(s_ids, s_kind, n, 0, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, p->start, &s_ng, &s_ne);
+#endif
         if (tid < n) {
             const int32_t kd = s_kind[tid];
             p->kind[tid] = kd;

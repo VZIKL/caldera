@@ -54,10 +54,10 @@ int weights(Context& context) {
          basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
                                               basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
                                               mtp_bytes, err));
-    uint64_t df_bytes = 0;
+    uint64_t df_bytes = o.drafter == "dspine2" ? basalt::core::Dspine2::plan_bytes(o.max_context) : 0;
     if (planned && !o.dflash2.empty() && o.spec >= 2) {
         basalt::core::Dflash2Config dc;
-        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, srcs.dflash2.bytes, dc, err)) {
+        if (!basalt::core::Dflash2Config::from_meta(*context.draft_meta, g, srcs.dflash2.bytes, dc, err)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }

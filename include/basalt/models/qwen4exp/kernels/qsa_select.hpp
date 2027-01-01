@@ -23,6 +23,10 @@
 
 namespace basalt::kernels {
 
+/// scores [rows,vocab] -> ids [rows,k], ascending id among the k largest scores; ties prefer lower ids.
+void vocab_topk_ids(const float* scores, int rows, int vocab, int k, int32_t* ids, void* stream);
+
+
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount]. Every entry
 /// below reads pooled row b at pooled + b * pooled_stride (idx_dim: contiguous; a session's interleaved layers: wider).
 void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,

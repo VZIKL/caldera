@@ -31,6 +31,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     std::string& ppl_base = o.ppl_base;
     std::string& ppl_out = o.ppl_out;
     basalt::core::ModelSources srcs;
+    basalt::core::ModelFile draft_file;
     basalt::core::ModelFile model_file;
     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
     bool a3b_pack = false;     // Qwen4-35B-A3B's shape: its own default VRAM reserve
@@ -74,6 +75,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         if (dense_pack && !srcs.experts.empty())
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
+        if (!o.draft_model.empty()) {
+            if (o.drafter != "dflash2" && o.drafter != "dspine2")
+                return fatal_start_error("--draft-model requires --drafter dflash2 or dspine2");
+            if (!draft_file.open(o.draft_model, merr) || !draft_file.load_meta(merr)) return fatal_start_error(merr);
+            auto section = draft_file.range(o.drafter);
+            if (section.empty()) return fatal_start_error(o.draft_model + " has no " + o.drafter + " section");
+            if (o.drafter == "dspine2") srcs.dspine2 = section;
+            else srcs.dflash2 = section;
+        }
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
         // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split)
@@ -100,7 +110,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             o.mtp = o.model;   // the DMTP round runs the MTP for T1 beside the block
         }
         else if (block) o.dflash2 = o.model;
-        else if (has_mtp) o.mtp = o.model;
+        else if (o.drafter == "dspine2") {
+            if (srcs.dspine2.empty()) return fatal_start_error(o.model + " has no dspine2 section");
+            if (!o.spec_given) o.spec = 8;
+        } else if (has_mtp) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (dense_pack) {
@@ -266,6 +279,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.vram_reserve_mib = reserve.mib;
     }
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
+    if (o.drafter == "dspine2" && (!o.serve || o.batch > 1 || o.kv_resident > 0 || o.gpus.mode != basalt::program::GpuMode::One ||
+        o.kv != "int8" || !o.kv_disk.empty() || o.spec != 8 || o.suffix_draft > 0))
+        return fatal_start_error("dspine2 needs single-session serving on one GPU, --kv int8 --spec 8 --suffix-draft 0 and resident KV");
     // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
     // and taken back by chain_b_off when the experts would not fit beside it.
     bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch > 1 &&
@@ -511,6 +527,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.ppl_out = &ppl_out;
     context.chosen_cards = &chosen_cards;
     context.srcs = &srcs;
+    context.draft_meta = o.draft_model.empty() ? &model_file.meta() : &draft_file.meta();
     context.model_file = &model_file;
     context.pack_files = &pack_files;
     context.expert_files = &expert_files;

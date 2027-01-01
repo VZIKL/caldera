@@ -160,6 +160,20 @@ __device__ __forceinline__ void load_xe(const Q81Block* __restrict__ x, int ncol
     }
 }
 
+template<int NB>
+__global__ void indexed_rows(const uint8_t* w, const int32_t* rows, const Q81Block* x, float* y, int n) {
+    __shared__ int4 xe[NB*4];
+    load_xe<NB>(x, 1, xe);
+    __syncthreads();
+    const int i = blockIdx.x * WPB + threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    if (i >= n) return;
+    q80p::BlockRow<NB> row;
+    q80p::row_load<false, NB>(w + (size_t) max(0, rows[i]) * q80p::row_bytes(NB), lane, row);
+    float v[1];
+    q80p::row_dot<NB, 1>(row, xe, lane, v);
+    if (!lane) y[i] = v[0];
+}
+
 // The exact pass.  Every row and column (k null or 0): one resident wave walks the rows, a warp per row, the next row
 // loaded while this one is computed.  Otherwise a slice of rows per block: the (row, column) pairs whose upper bound in
 // y reaches the column's threshold, a warp per listed row.
@@ -469,19 +483,22 @@ void launch_wide_gfx11(const void* w, const void* x, float* y, int n_out, int nc
     launch_pdl(q80p_wide_wmma_gfx11_kernel<NB>, dim3((unsigned) g), dim3(kWideWarps * WARP), kWideSmemGfx11<NB>, s,
                (const uint8_t*) w, (const Q81Block*) x, y, n_out, ncols);
 }
+bool head_gfx11() {
+    static thread_local int arch_major[64] = {};
+    const int dev = opt_in_device("q80p wide");
+    int& major = arch_major[dev];
+    if (major == 0) {
+        cudaDeviceProp prop{};
+        major = cudaGetDeviceProperties(&prop, dev) == cudaSuccess ? prop.major : -1;
+    }
+    return major == 11;
+}
 #endif
 
 template <int NB>
 void launch_wide(const void* w, const void* x, float* y, int n_out, int ncols, cudaStream_t s) {
 #if defined(BASALT_BACKEND_HIP)
-    static int arch_major[64] = {};
-    int arch_dev = 0;
-    (void) cudaGetDevice(&arch_dev);
-    if (arch_major[arch_dev] == 0) {
-        cudaDeviceProp prop{};
-        arch_major[arch_dev] = (cudaGetDeviceProperties(&prop, arch_dev) == cudaSuccess) ? prop.major : -1;
-    }
-    if (arch_major[arch_dev] == 11) {
+    if (head_gfx11()) {
         launch_wide_gfx11<NB>(w, x, y, n_out, ncols, s);
         return;
     }
@@ -973,7 +990,12 @@ void q80p_unpack(void* rows, int n_in, int64_t n, void* stream) {
 }
 
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (ncols <= kWideFrom - 1) {
+    // On gfx11 the exact row kernel beats a half-empty 16-column WMMA tile throughout its 1..8 range.
+    bool rows = ncols < kWideFrom;
+#if defined(BASALT_BACKEND_HIP)
+    if (!rows && ncols <= 8 && head_gfx11()) rows = true;
+#endif
+    if (rows) {
         dispatch(weights, x_q8_1, y, n_in, n_out, ncols, nullptr, nullptr, stream, "q80p_mmvq", n_out);
         return;
     }
@@ -986,6 +1008,18 @@ void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int 
     if (n_in == 2048) launch_wide<64>(weights, x_q8_1, y, n_out, ncols, s);
     else launch_wide<80>(weights, x_q8_1, y, n_out, ncols, s);
     check("q80p_mmvq");
+}
+
+void q80p_mmvq_rows(const void* weights, const int32_t* rows, const void* x, float* y, int n_in, int n, void* stream) {
+    if (!q80p_supported(n_in, 1) || !weights || !rows || !x || !y || n <= 0) {
+        basalt::log::error("basalt", "q80p_mmvq_rows: invalid arguments");
+        std::exit(1);
+    }
+    int grid = (n + WPB - 1) / WPB;
+    auto s = (cudaStream_t) stream;
+    if (n_in == 2048) indexed_rows<64><<<grid, WPB*WARP, 0, s>>>((const uint8_t*) weights, rows, (const Q81Block*) x, y, n);
+    else indexed_rows<80><<<grid, WPB*WARP, 0, s>>>((const uint8_t*) weights, rows, (const Q81Block*) x, y, n);
+    check("q80p_mmvq_rows");
 }
 
 size_t q80p_vhead_scratch_bytes() { return sizeof(VScratch); }

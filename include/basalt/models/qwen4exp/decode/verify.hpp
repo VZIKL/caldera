@@ -84,7 +84,7 @@ struct DecodeGaps {
         DecodeHostTiming::mark(i);
         if (!host_on) return;
         const auto n = std::chrono::steady_clock::now();
-        if (i >= 0) hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
+        if (i >= 0 && hlast != std::chrono::steady_clock::time_point{}) hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
         hlast = n;
     }
 };
@@ -480,6 +480,7 @@ public:
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
     /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
+    void set_dspine2_scores(float* p) { ds_scores_ = p; }
     void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
         df_taps_ = taps;
         df_ld_ = ld;
@@ -581,6 +582,7 @@ private:
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
     } fl_;
+    float* ds_scores_ = nullptr;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;

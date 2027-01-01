@@ -61,6 +61,7 @@ set(_qwen4exp_kernels_cu_srcs
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
+  src/models/qwen4exp/kernels/dspine2.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
 )
 basalt_mark_hip_sources(${_qwen4exp_kernels_cu_srcs}
@@ -132,6 +133,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
+  src/models/qwen4exp/kernels/dspine2.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
 )
 # the v3 prompt attention and the decode attention (its NVFP4 tile decode) build in their own small static library for the arch-specific target, so its NVFP4 codes

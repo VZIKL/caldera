@@ -22,7 +22,9 @@
 
 
 #include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -154,13 +156,13 @@ int wide_check(int n_in, int rows, cudaStream_t s) {
     const std::vector<float> one = chain_table(hw, hxq.data(), kCols, rows, nb);
     std::vector<float> got(one.size());
     int fail = 0;
-    for (const int nc : {9, 16, 17, 40, 96, 224}) {
+    for (const int nc : {6, 7, 8, 9, 16, 17, 40, 96, 224}) {
         ck(cudaMemsetAsync(y1, 0xff, (size_t) kCols * rows * 4, s), "wide clear");
         k::q80p_mmvq(wp, xq, y1, n_in, rows, nc, s);
         ck(cudaMemcpyAsync(got.data(), y1, (size_t) nc * rows * 4, cudaMemcpyDeviceToHost, s), "wide got");
         ck(cudaStreamSynchronize(s), "wide sync");
         const bool ok = std::memcmp(got.data(), one.data(), (size_t) nc * rows * 4) == 0;
-        std::printf("q80p_mmvq n_in %d rows %d ncols %d (wide pass): %s\n", n_in, rows, nc,
+        std::printf("q80p_mmvq n_in %d rows %d ncols %d (exact pass): %s\n", n_in, rows, nc,
                     ok ? "bitwise the chain reference" : "DIFFERS");
         if (!ok) fail = 1;
     }

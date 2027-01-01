@@ -229,6 +229,7 @@ Result Engine::solo_kept(int keep) {
     if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
         return {Status::Error, e};
     if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
+    if (dspine2.on() && !dspine2.commit(false, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }
@@ -238,6 +239,15 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     (void) n;
     std::string e;
     solo_n_ = 0;
+    if (dspine2.on()) {
+        // Unlike DFlash2 the draft reads the target recurrence, so the commit cannot overlap it.
+        if (!ver.commit_flush(e)) return {Status::Error, e};
+        if (solo_hook_ != nullptr) (*solo_hook_)();
+        if (!dspine2.draft(anchor, pos, solo_kept_, ss, ver.stream(), solo_draft_, solo_conf_, e,
+                           [this] { rank_ahead(); })) return {Status::Error, e};
+        solo_n_ = 7;
+        return {};
+    }
     if (dm_on) return solo_draft_dmtp(anchor, pos);
     if (df_on) return solo_draft_block(anchor, pos);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};

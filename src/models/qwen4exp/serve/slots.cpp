@@ -63,6 +63,7 @@ bool Engine::zero_slot(int b, std::string& e) {
         solo_bound_->ple_prev[1] = -1;
         solo_bound_->ple_token = -1;
     }
+    if (dspine2.on()) dspine2.reset();
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
@@ -410,6 +411,7 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
     }
     if (!cards_idle("restoring cells", e)) return false;
+    if (dspine2.on()) dspine2.reset();
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
@@ -507,6 +509,7 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (dspine2.on()) dspine2.reset();
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
@@ -702,7 +705,7 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
     // without a drafter S is 1, so a read alone would take one token a window: it takes the solo windows' full width, whose
     // graphs warm_graphs captured. A row's bits do not depend on its window's width.
     const bool can_solo = solo() || (!solo_off_ && stages.empty() && !read_others_);
-    const int W = (mtp_on || df_on || read_others_ || !can_solo) ? std::min(S, basalt::kernels::kVerifySegMaxT) : std::max(S, ver.solo_max_t());
+    const int W = (mtp_on || df_on || dspine2.on() || read_others_ || !can_solo) ? std::min(S, basalt::kernels::kVerifySegMaxT) : std::max(S, ver.solo_max_t());
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
