@@ -75,22 +75,25 @@ __host__ __device__ inline size_t list_bytes(int n_out) { return (size_t) kListH
 
 // The warp's sums of v[0..M) (M a power of two, 2..16), scattered: lane L ends with the sum of v[(L / (32 / M)) % M].
 // Each step trades half of the values with the lane `mask` away and keeps the half its bit selects.
-template <int M>
-__device__ __forceinline__ float sum_scatter(float (&v)[M], int lane) {
+// Strata's TSUM schedule, expressed with native shuffles and fixed-size halves for gfx11.
+template<int P, int Mask = 16>
+__device__ __forceinline__ float sum_scatter(float (&v)[P], int lane) {
+    static_assert(P >= 1 && P <= 16 && !(P & (P-1)));
+    if constexpr (P == 1) {
+        float x = v[0];
 #pragma unroll
-    for (int h = M / 2; h >= 1; h /= 2) {
-        const int mask = 32 * h / M;
-        const bool up = (lane & mask) != 0;
+        for (int i = Mask; i > 0; i >>= 1) x += __shfl_xor_sync(0xffffffffu, x, i);
+        return x;
+    } else {
+        constexpr int H = P / 2;
+        float next[H];
 #pragma unroll
-        for (int i = 0; i < h; ++i) {
-            const float send = up ? v[i] : v[i + h];
-            v[i] = (up ? v[i + h] : v[i]) + __shfl_xor_sync(0xffffffff, send, mask);
+        for (int j = 0; j < H; ++j) {
+            float a = v[j], b = v[H+j];
+            next[j] = ((lane & Mask) ? b : a) + __shfl_xor_sync(0xffffffffu, (lane & Mask) ? a : b, Mask);
         }
+        return sum_scatter<H, Mask/2>(next, lane);
     }
-    float r = v[0];
-#pragma unroll
-    for (int mask = 16 / M; mask >= 1; mask /= 2) r += __shfl_xor_sync(0xffffffff, r, mask);
-    return r;
 }
 
 // ---- the layout
@@ -100,7 +103,16 @@ template <int NB>
 __global__ void __launch_bounds__(NB) q80p_pack_kernel(uint8_t* __restrict__ w) {
     uint8_t* row = w + (size_t) blockIdx.x * q80p::row_bytes(NB);
     const int b = threadIdx.x;
+#if defined(BASALT_BACKEND_HIP)
+    // Finish all global reads before any wave overwrites the in-place Q8 row.
+    __shared__ uint32_t snapshot[q80p::row_bytes(NB) / 4];
+    for (int i = b; i < q80p::row_bytes(NB) / 4; i += NB)
+        snapshot[i] = reinterpret_cast<const uint32_t*>(row)[i];
+    __syncthreads();
+    const Q80Block* src = reinterpret_cast<const Q80Block*>(snapshot) + b;
+#else
     const Q80Block* src = reinterpret_cast<const Q80Block*>(row) + b;
+#endif
     const uint16_t d = *reinterpret_cast<const uint16_t*>(&src->d);
     uint8_t u[32];
 #pragma unroll
@@ -653,7 +665,8 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
                     u = DP4A((int) h[7], e.w, u);
                     const float4 f = sc[j][b];
                     v[j] = fmaf(cur.d[i] * f.x, (float) u + f.y, v[j]);   // (float) u + f.y is exact
-                    v[P + j] = fmaf(cur.d[i], f.z, v[P + j]);
+                    // The interval radius uses magnitudes; only the center is signed.
+                    v[P + j] = fmaf(fabsf(cur.d[i]), fabsf(f.z), v[P + j]);
                 }
             }
         }
