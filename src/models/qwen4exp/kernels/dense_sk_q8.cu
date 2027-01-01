@@ -236,6 +236,52 @@ dense_sk_q8_wmma_hip_kernel(const uint8_t* __restrict__ w0, float* __restrict__ 
 #endif
 }
 
+// Reproduce dense_sk_q8_wmma_hip_kernel: the same eight partial sums, in the same order.
+template<int T>
+__global__ void dot211(const unsigned char* w0, float* y0, int n0, const unsigned char* w1, float* y1, int n1,
+                       const unsigned char* x, int k) {
+    constexpr int G=4, lanes=32, words=2;
+    const int idx=(blockIdx.x*blockDim.x+threadIdx.x)/lanes, lane=threadIdx.x%lanes;
+    const bool second=idx>=n0;
+    const int row=second?idx-n0:idx, nb=k/32;
+    auto w=(second?w1:w0)+row*nb*34;
+    float acc[T]={};
+    pdl_wait();pdl_launch_dependents();
+    for(int b=2*(lane/G);b<nb;b+=16){
+        const auto a=reinterpret_cast<const unsigned*>(w+34*b);
+        const int off=(lane%G)*words;
+        float sw0=__half2float(__ushort_as_half((unsigned short)a[0]));
+        float sw1=__half2float(__ushort_as_half((unsigned short)(a[8]>>16)));
+        int lo[words],hi[words];
+#pragma unroll
+        for(int j=0;j<words;j++){
+            int i=j+off;
+            lo[j]=(a[i]>>16)|(a[i+1]<<16);hi[j]=a[i+9];
+        }
+#pragma unroll
+        for(int t=0;t<T;t++){
+            const auto q=reinterpret_cast<const int*>(x+36*(t*nb+b));
+            float sx0=__half2float(__ushort_as_half((unsigned short)q[0]));
+            float sx1=__half2float(__ushort_as_half((unsigned short)q[9]));
+            int d0=0,d1=0;
+#pragma unroll
+            for(int j=0;j<words;j++){
+                d0=__dp4a(lo[j],q[off+1+j],d0);d1=__dp4a(hi[j],q[off+10+j],d1);
+            }
+#pragma unroll
+            for(int i=1;i<G;i*=2){d0+=__shfl_xor(d0,i,G);d1+=__shfl_xor(d1,i,G);}
+            acc[t]=fmaf(sw0*sx0,float(d0),acc[t]);acc[t]=fmaf(sw1*sx1,float(d1),acc[t]);
+        }
+    }
+#pragma unroll
+    for(int t=0;t<T;t++){
+        float sum=acc[t];
+#pragma unroll
+        for(int i=1;i<8;i++)sum+=__shfl(acc[t],i*G,lanes);
+        if(!lane)(second?y1:y0)[t*(second?n1:n0)+row]=sum;
+    }
+}
+
 int q8_hip_arch_major() noexcept {
     static int arch[64] = {};
     int dev = 0;
@@ -606,6 +652,24 @@ void dense_sk_q8(DenseTcLayout layout, const void* w0, float* y0, int n_out0, co
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
     (void) layout;
     const int rows = n_out0 + (w1 != nullptr ? n_out1 : 0);
+    // Only the full A3B projection shapes measured on this gfx1100 build.
+    const bool a3b = (n_in == 2048 && ((n_out0 == 8192 && (!w1 || n_out1 == 4096)) ||
+                                      (n_out0 == 512 && w1 && n_out1 == 512))) ||
+                     (n_in == 4096 && n_out0 == 2048 && !w1);
+    if (a3b && ncols >= 1 && ncols <= 4 && q8_hip_arch_major()==11) {
+        const dim3 grid(rows / 4);
+        const auto run = [&](auto kernel) {
+            launch_pdl(kernel,grid,dim3(128),0,s,(const uint8_t*)w0,y0,n_out0,(const uint8_t*)w1,y1,n_out1,
+                       (const uint8_t*)x_q8_1,n_in);
+        };
+        switch(ncols) {
+            case 1: run(dot211<1>); break;
+            case 2: run(dot211<2>); break;
+            case 3: run(dot211<3>); break;
+            case 4: run(dot211<4>); break;
+        }
+        return;
+    }
     if (rows >= 4096 && ncols >= 8) {
         const int nt0 = (n_out0 + 31) / 32;
         const int nt1 = w1 != nullptr ? (n_out1 + 31) / 32 : 0;

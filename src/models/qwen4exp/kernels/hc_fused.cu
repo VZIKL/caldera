@@ -283,7 +283,7 @@ __global__ void __launch_bounds__(256) hc_hip_norm_kernel(HcFusedArgs a, float* 
     }
 }
 
-template <int WK_DOWN, int WK_INJ>
+template <int WK_DOWN, int WK_INJ, int TT = HIP_T_TILE>
 __global__ void __launch_bounds__(128) hc_hip_down_kernel(
     HcFusedArgs a, const float* __restrict__ xn,
     const int8_t* __restrict__ q_down, const uint16_t* __restrict__ s_down, int srow_down,
@@ -291,16 +291,16 @@ __global__ void __launch_bounds__(128) hc_hip_down_kernel(
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int t0 = (int) blockIdx.y * HIP_T_TILE;
-    const int nt = min(HIP_T_TILE, a.T - t0);
+    const int t0 = (int) blockIdx.y * TT;
+    const int nt = TT == 1 ? 1 : min(TT, a.T - t0);
     const bool inject_block = (int) blockIdx.x == (HIP_LR / 4);
     const int row = inject_block ? warp : (int) blockIdx.x * 4 + warp;
     if (inject_block && a.w_inject == nullptr) return;
 
     const int wk = inject_block ? WK_INJ : WK_DOWN;
-    float acc[HIP_T_TILE];
+    float acc[TT];
 #pragma unroll
-    for (int k = 0; k < HIP_T_TILE; ++k) acc[k] = 0.0f;
+    for (int k = 0; k < TT; ++k) acc[k] = 0.0f;
 
     if (wk == HIP_W_BF16) {
         const uint4* w4 = reinterpret_cast<const uint4*>((inject_block ? a.w_inject : a.w_down) + (size_t) row * HIP_D);
@@ -350,18 +350,18 @@ __global__ void __launch_bounds__(128) hc_hip_down_kernel(
     }
 }
 
-template <int WK_UP>
+template <int WK_UP, int TT = HIP_T_TILE>
 __global__ void __launch_bounds__(256) hc_hip_up_kernel(
     HcFusedArgs a, const float* __restrict__ xn,
     const int8_t* __restrict__ q_up, const uint16_t* __restrict__ s_up, int srow_up) {
-    __shared__ float s_lo[HIP_T_TILE][HIP_LR];
-    __shared__ float s_g[HIP_T_TILE][HIP_HC][32];
+    __shared__ float s_lo[TT][HIP_LR];
+    __shared__ float s_g[TT][HIP_HC][32];
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int d0 = (int) blockIdx.x * 32;
-    const int t0 = (int) blockIdx.y * HIP_T_TILE;
-    const int nt = min(HIP_T_TILE, a.T - t0);
+    const int t0 = (int) blockIdx.y * TT;
+    const int nt = TT == 1 ? 1 : min(TT, a.T - t0);
 
     for (int idx = tid; idx < nt * HIP_LR; idx += 256) {
         const int k = idx / HIP_LR;
@@ -374,9 +374,9 @@ __global__ void __launch_bounds__(256) hc_hip_up_kernel(
         const int c = r >> 5;
         const int dd = r & 31;
         const int i = c * HIP_N + d0 + dd;
-        float acc[HIP_T_TILE];
+        float acc[TT];
 #pragma unroll
-        for (int k = 0; k < HIP_T_TILE; ++k) acc[k] = 0.0f;
+        for (int k = 0; k < TT; ++k) acc[k] = 0.0f;
 
         if (WK_UP == HIP_W_BF16) {
             const uint4* w4 = reinterpret_cast<const uint4*>(a.w_up + (size_t) i * HIP_LR);
@@ -771,10 +771,18 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         if (inj_hc8)
             hc_hip_down_kernel<HIP_W_BF16, HIP_W_HC8><<<dim3(down_blocks, (unsigned) t_tiles), 128, 0, cs>>>(
                 a, xn, nullptr, nullptr, 0, q_inj, s_inj, srow_inj);
+        // One token per CTA keeps the A3B BF16 dot accumulators in registers.
+        else if (HIP_N == 2048 && a.T <= 8)
+            hc_hip_down_kernel<HIP_W_BF16, HIP_W_BF16, 1><<<dim3(down_blocks, (unsigned) a.T), 128, 0, cs>>>(
+                a, xn, nullptr, nullptr, 0, nullptr, nullptr, 0);
         else
             hc_hip_down_kernel<HIP_W_BF16, HIP_W_BF16><<<dim3(down_blocks, (unsigned) t_tiles), 128, 0, cs>>>(
                 a, xn, nullptr, nullptr, 0, nullptr, nullptr, 0);
-        hc_hip_up_kernel<HIP_W_BF16><<<dim3(HIP_N / 32, (unsigned) t_tiles), 256, 0, cs>>>(
+        if (HIP_N == 2048 && a.T <= 8)
+            hc_hip_up_kernel<HIP_W_BF16, 1><<<dim3(HIP_N / 32, (unsigned) a.T), 256, 0, cs>>>(
+            a, xn, nullptr, nullptr, 0);
+        else
+            hc_hip_up_kernel<HIP_W_BF16><<<dim3(HIP_N / 32, (unsigned) t_tiles), 256, 0, cs>>>(
             a, xn, nullptr, nullptr, 0);
     }
 
