@@ -109,7 +109,7 @@ Verifier::~Verifier() {
     }
     const OnDevice on_device(device_);
 #if defined(BASALT_BACKEND_HIP)
-    if (hip_launch_thr_.joinable()) hip_launch_thr_.join();
+    hip_launch_thr_.join();
 #endif
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);

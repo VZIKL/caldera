@@ -213,9 +213,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         }
     }
 #if defined(BASALT_BACKEND_HIP)
-    if (hip_launch_thr_.joinable()) hip_launch_thr_.join();
-    hip_launch_err_.store(0, std::memory_order_relaxed);
-    hip_launch_done_.store(true, std::memory_order_release);
+    hip_launch_thr_.join();
+    hip_launch_err_ = cudaSuccess;
     const cudaGraphExec_t g_ex = ar_off_ ? exec_nr_[T] : exec_[T];
     cudaError_t le = cudaSuccess;
     const bool hip_async_launch = !ar_on();
@@ -244,17 +243,16 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             taps_hook_ = nullptr;
             if (df_taps_event() == nullptr) taps_fn = nullptr;
         }
-        hip_launch_done_.store(false, std::memory_order_release);
         const cudaStream_t g_cs = cs_;
         const int g_dev = device_;
         const bool rec_post = (next_ == nullptr);
         const int n_vocab_i = (int) n_vocab_;
         hip_launch_thr_.run([this, g_ex, g_cs, g_dev, rec_post, early_sample, probe, T, n_vocab_i,
-                                       sp_early, taps_fn = std::move(taps_fn)]() mutable {
-            (void) cudaSetDevice(g_dev);
-            const cudaError_t e = cudaGraphLaunch(g_ex, g_cs);
+                             sp_early, taps_fn = std::move(taps_fn)]() mutable {
+            cudaError_t e = cudaSetDevice(g_dev);
+            if (e == cudaSuccess) e = cudaGraphLaunch(g_ex, g_cs);
             if (e != cudaSuccess) {
-                hip_launch_err_.store((int) e, std::memory_order_release);
+                hip_launch_err_ = e;
             } else {
                 if (rec_post) decode_events().record(DecodeEvents::kVerifyPost, g_cs);
                 if (early_sample) {
@@ -264,7 +262,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 (void) cudaStreamQuery(g_cs);
                 if (taps_fn) taps_fn();
             }
-            hip_launch_done_.store(true, std::memory_order_release);
         });
     }
 #else
@@ -372,7 +369,8 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             if (now - fl_.last_flush > std::chrono::microseconds(2000)) {
                 fl_.last_flush = now;
 #if defined(BASALT_BACKEND_HIP)
-                const cudaError_t q = hip_launch_done_.load(std::memory_order_acquire) ? cudaStreamQuery(cs_) : cudaErrorNotReady;
+                cudaError_t q = cudaErrorNotReady;
+                if (hip_launch_thr_.finished()) q = hip_launch_err_ == cudaSuccess ? cudaStreamQuery(cs_) : hip_launch_err_;
 #else
                 const cudaError_t q = cudaStreamQuery(cs_);
 #endif
@@ -502,10 +500,9 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     const int64_t pos0 = fl_.pos0;
     const bool sampled = fl_.sampled, biased = fl_.biased, early_sample = fl_.early_sample, probe = fl_.probe;
 #if defined(BASALT_BACKEND_HIP)
-    if (hip_launch_thr_.joinable()) hip_launch_thr_.join();
-    const cudaError_t hip_le = (cudaError_t) hip_launch_err_.load(std::memory_order_acquire);
-    if (hip_le != cudaSuccess) {
-        err = std::string("verify: launch: ") + cudaGetErrorString(hip_le);
+    hip_launch_thr_.join();
+    if (hip_launch_err_ != cudaSuccess) {
+        err = std::string("verify: launch: ") + cudaGetErrorString(hip_launch_err_);
         return false;
     }
 #endif
