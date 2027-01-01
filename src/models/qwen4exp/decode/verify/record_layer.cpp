@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
+#include "mapped_experts.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -336,6 +337,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
     // the ring on its own stream, forked after the router, joined where the side branch is
     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;
+    mapped_stage_active = false;
     ring_fork = pk_ring;
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
@@ -547,7 +549,18 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
 #if defined(BASALT_BACKEND_HIP)
         if (solo_top8) {
             try {
-                dec_moe_route_top8(ra, v_.logits_, v_.ids_, v_.w_, g.norm_topk, cs);
+#if defined(BASALT_QWEN4_GFX1100)
+                auto* aliases = mapped_experts::table(*v_.dm_);
+                if (mapped_experts::wide(n) && aliases && !v_.batch_rec_ && v_.dm_->vram < 0 && v_.tile_type(l) == 0) {
+                    dec_moe_route_bus(ra, v_.logits_, v_.ids_, v_.w_, g.norm_topk, cs, aliases + l * g.n_expert, mapped_transfer::scratch(aliases), mapped_transfer::tickets(v_.dm_->m_w)+l);
+                    const auto& fmt = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+                    auto layout = native_expert_layout(fmt.gu_type,fmt.d_type,fmt.n_embd,fmt.n_ff,0.0f,fmt.up_type);
+                    mapped_expert_stage(false,layout,n,ra.plan,mapped_transfer::scratch(aliases),mapped_transfer::tickets(v_.dm_->m_w)+l,
+                                 ra.xq,v_.hit_scratch_,v_.parts_,cs);
+                    mapped_stage_active = true;
+                } else
+#endif
+                    dec_moe_route_top8(ra, v_.logits_, v_.ids_, v_.w_, g.norm_topk, cs);
             }
             catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else

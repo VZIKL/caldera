@@ -1,5 +1,8 @@
+#include "../../kernels/expert_snapshot.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
+#include "mapped_experts.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -17,6 +20,35 @@ using namespace verify_detail;
 // The device-planned tail's window start: residency tables, the flag words, and the peer card's persistent window.
 bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
     if (!dm_sync(err)) return false;
+#if defined(BASALT_QWEN4_GFX1100)
+    if (auto* dst = mapped_experts::table(*dm_)) {
+        for(int i=0;i<40;i++) {
+            auto& box=mapped_transfer::tickets(dm_->h_w)[i];
+            box.up=box.back=box.failed=0;
+        }
+        if (gm && mapped_experts::wide(fl_.T)) {
+            // dm_sync advanced the pin ring. Never infer address stability from an unchanged residency row.
+            const int slot = (dm_->pin_i + DecMoe::kPinSlots - 1) % DecMoe::kPinSlots;
+            auto* host = reinterpret_cast<mapped_experts::Addr*>(dm_->pin + slot * dm_->pin_stride + mapped_experts::entries * 24);
+            size_t different = 0;
+            const size_t mapped = mapped_experts::snapshot(dynamic_cast<const FileExpertSource*>(warm_src_), hits_.h_res, host, different);
+            static_assert(mapped_experts::entries == expert_snapshot::count);
+            bool pulled = false;
+            const auto rc = expert_snapshot::stage(dst, dm_->pin, reinterpret_cast<uint8_t*>(host) - dm_->pin, cs_, pulled);
+            if (!pulled && rc == cudaSuccess) {
+                static const bool once = []{basalt::log::warn("basalt verify", "expert_snapshot DMA fallback");return true;}();
+                (void)once;
+            }
+            if (rc != cudaSuccess) { err = "verify: bus alias upload failed"; return false; }
+            static const bool logged = [mapped, different, pulled] {
+                if (pulled) basalt::log::info("basalt verify", "expert_snapshot mapped table");
+                basalt::log::info("basalt verify", "mapped experts first mapped snapshot %zu different %zu", mapped, different);
+                return true;
+            }();
+            (void) logged;
+        }
+    }
+#endif
     decode_events().stamp(4);
     if (gm) gm->mark(13);
     *(volatile uint32_t*) (dm_->h_w + 0) = 0;
@@ -82,6 +114,12 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
 // The peer window ends with CUDA0's last ring.
 bool Verifier::dm_end(std::string& err) {
     if (dm_ == nullptr) return true;
+#if defined(BASALT_QWEN4_GFX1100)
+    if (mapped_experts::table(*dm_)) for(int i=0;i<40;i++) {
+        const auto& box=mapped_transfer::tickets(dm_->h_w)[i];
+        if(box.failed){err="verify: mapped experts cold handoff failed at layer "+std::to_string(i);return false;}
+    }
+#endif
     for (DecMoe::XPeer& x : dm_->xp) {
         if (!x.live) continue;
         const OnDevice on(x.dev);

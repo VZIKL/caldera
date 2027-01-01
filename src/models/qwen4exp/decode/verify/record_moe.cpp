@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
+#include "mapped_experts.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -115,6 +116,16 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                          (int) cap);
         } else {
             v_.landed_glue_ = false; stamp(l, 33);
+#if defined(BASALT_QWEN4_GFX1100)
+            if (mapped_stage_active) {
+                auto* aliases=mapped_experts::table(*v_.dm_);
+                if(!aliases || v8_layer_descs){err="verify mapped experts: changed expert plan";return false;}
+                try {
+                    mapped_expert_stage(true,L,n,P,mapped_transfer::scratch(aliases),mapped_transfer::tickets(v_.dm_->m_w)+l,
+                                 gx,v_.hit_scratch_,parts_out,cs);
+                } catch (const std::exception& e) {err=std::string("verify mapped experts: ")+e.what();return false;}
+            } else
+#endif
             if (v8_layer_descs != nullptr) {
                 PdlScope ps(pdl);
                 exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, P->ptr, P->start, P->counts,

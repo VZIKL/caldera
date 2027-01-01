@@ -17,6 +17,9 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/gpu/runtime.hpp"
+#include "verify/mapped_scope.hpp"
+#include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/platform/compiler.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -277,6 +280,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     // the GPU's copy_rows_from_mapped zeroes the rows it computed itself
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap);
+    bool moved=false;
     bool any_cpu = false;
     for (int64_t i = 0; i < n; ++i)
         if (kind[i] < 0) { any_cpu = true; break; }
@@ -320,6 +324,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (kind[i] >= 0) {             // CUDA0, PCIe, or a peer result staged into this row below
                 if (kind[i] == 0) ++d.cache_hits;
                 else ++d.offload_entries;   // PCIe or another GPU
+                if (ext && mapped_transfer::current && kind[i] == 1 && std::find(ids, ids + i, ids[i]) == ids + i) {
+                    moved=true; ++d.pcie_experts;
+                    static const bool logged = [] {
+                        basalt::log::info("basalt verify", "mapped experts observed PCIe route in published ring");
+                        return true;
+                    }();
+                    (void) logged;
+                }
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU;
@@ -372,6 +384,25 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.multi_entries;
         }
     const auto c3 = std::chrono::steady_clock::now();
+    static_assert(mapped_transfer::cap <= ExpertPool::kMaxSplitMulti);
+    auto finish_gu=[&](const NativeFmt& fmt){
+        if (!moved) return true;
+        auto* ticket=mapped_transfer::current;
+        if (!ticket || n>64 || fmt.n_ff!=512 || fmt.h_bytes!=584) return false;
+        auto start=std::chrono::steady_clock::now();
+        for(unsigned i=0;!std::atomic_ref<uint32_t>(ticket->up).load(std::memory_order_acquire);++i){
+            if(!(i&1023) && std::chrono::steady_clock::now()-start>std::chrono::milliseconds(500))return false;
+            basalt::platform::cpu_relax();
+        }
+        alignas(64) float ff[512];
+        for(int i=0;i<n;i++)if(kind[i]==1){
+            const float* g=ticket->gu+i*1024;
+            for(int r=0;r<512;r++)ff[r]=swiglu({},g[r],g[r+512]);
+            native_quant_h(fmt,ff,ticket->hidden+2*i);
+        }
+        std::atomic_ref<uint32_t>(ticket->back).store(1,std::memory_order_release);
+        return true;
+    };
     // the pool takes at most kMaxSplitMulti jobs a batch
     for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti) {
         const auto& fmt = lay.fmt[(size_t) d.layers];
@@ -380,8 +411,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (!d.prompt && d.pool->groups() > 0 && !per_exp && fmt.d_type == GGML_TYPE_Q6_K &&
             (fmt.gu_type == GGML_TYPE_Q5_K || fmt.gu_type == GGML_TYPE_Q6_K)) {
             // The split interface gives each L3 its own row queue, with stealing when a group finishes.
-            if (d.pool->start_split_multi_native(fmt, jobs, count)) d.pool->finish_split_multi_native();
+            const bool pending=d.pool->start_split_multi_native(fmt,jobs,count);
+            const bool ok=finish_gu(fmt);
+            if(pending)d.pool->finish_split_multi_native();
+            if(!ok){d.failed=true;d.fail="mapped experts GU handoff";d.fail_layer=d.layers;return;}
         } else {
+            if(!finish_gu(fmt)){d.failed=true;d.fail="mapped experts GU handoff";d.fail_layer=d.layers;return;}
             d.pool->run_split_multi_native(fmt, jobs, count, !d.prompt);
         }
     }

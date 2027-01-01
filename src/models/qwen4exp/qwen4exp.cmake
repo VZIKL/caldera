@@ -66,7 +66,11 @@ set(_qwen4exp_kernels_cu_srcs
 )
 if(BASALT_BACKEND STREQUAL "HIP" AND CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1100")
   set(_qwen4exp_gfx1100_srcs
-    src/models/qwen4exp/kernels/refill_probe.cu)
+    src/models/qwen4exp/kernels/refill_probe.cu
+    src/models/qwen4exp/kernels/mapped_route.cu
+    src/models/qwen4exp/kernels/mapped_stage.cu
+    src/models/qwen4exp/kernels/expert_snapshot.cu)
+  set_property(SOURCE src/models/qwen4exp/kernels/mapped_route.cu APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
   list(APPEND _qwen4exp_kernels_cu_srcs ${_qwen4exp_gfx1100_srcs})
   target_compile_definitions(model_qwen4exp PRIVATE BASALT_QWEN4_GFX1100=1)
 endif()

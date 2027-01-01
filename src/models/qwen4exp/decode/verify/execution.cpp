@@ -4,6 +4,8 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
+#include "mapped_experts.hpp"
+#include "mapped_scope.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -160,6 +162,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     const bool tail = tail_on();   // the graph launched below runs the device-planned tail
     gs_split_ = tail && gs_mixl_ != nullptr;
     if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
+    fl_.T = T;
     if (tail) {   // this window's residency, then the peer window ahead of CUDA0's
         if (!dm_begin(err, &gm)) return false;
     }
@@ -291,7 +294,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     if (auto f = take_post_launch()) f();
     gm.mark(15);
-    fl_.T = T;
     fl_.pos0 = pos0;
     fl_.k = 0;
     fl_.waiting = false;
@@ -401,6 +403,9 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         progress_at("verify window: the CPU experts of layer", l);
         if (tail_on()) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
             const basalt::kernels::DmRing& R = dm_->h_ring[k];
+#if defined(BASALT_QWEN4_GFX1100)
+            mapped_transfer::Scope scope(mapped_experts::table(*dm_) ? mapped_transfer::tickets(dm_->h_w) + l : nullptr);
+#endif
             sink_.ext_kind = R.kind;
             if (pool != nullptr)
                 pool(user, dm_->h_x + (size_t) k * dm_->x_stride, R.ids, n, ss.k, h_ymiss_, l);

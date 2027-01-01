@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
+#include "mapped_experts.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
@@ -109,6 +110,12 @@ bool Verifier::dm_init(std::string& err) {
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
     d->xh_stride = basalt::kernels::dec_moe_xh_bytes((int) N) / (size_t) kVerifyDmMaxRows * (size_t) T;
+#if defined(BASALT_QWEN4_GFX1100)
+    const bool bus = !split && !peers && g.n_layers == 40 && g.n_expert == 256 && K == 8 && N == 2048 &&
+                     dynamic_cast<const FileExpertSource*>(warm_src_) && mapped_experts::supported();
+#else
+    constexpr bool bus = false;
+#endif
     bool ok = cudaMalloc((void**) &d->res0, (size_t) LE * 4) == cudaSuccess &&
               cudaMalloc((void**) &d->res1, (size_t) LE * 4) == cudaSuccess &&
               cudaMalloc((void**) &d->plan, sizeof(DmPlan)) == cudaSuccess &&
@@ -117,7 +124,7 @@ bool Verifier::dm_init(std::string& err) {
               mapped((size_t) d->rings * sizeof(DmRing), (void**) &d->h_ring, (void**) &d->m_ring) &&
               mapped((size_t) d->rings * d->x_stride * 4, (void**) &d->h_x, (void**) &d->m_x) &&
               mapped((size_t) d->rings * d->xq_stride, (void**) &d->h_xq, (void**) &d->m_xq) &&
-              mapped(256, (void**) &d->h_w, (void**) &d->m_w) &&
+              mapped(256+(bus?40*sizeof(mapped_transfer::Ticket):0), (void**) &d->h_w, (void**) &d->m_w) &&
               mapped((size_t) (T * K * N) * 4, (void**) &d->h_rows, (void**) &d->m_rows) &&
               cudaMalloc(&d->vscr, dec_moe_vram_scratch_bytes((int) lay.fmt[0].n_ff)) == cudaSuccess &&
               cudaMalloc((void**) &d->vsync, (kDmCap + 1) * 4) == cudaSuccess &&
@@ -136,9 +143,10 @@ bool Verifier::dm_init(std::string& err) {
     if (ok && hits_.slot_off != nullptr && hits_.n_slots > 0)
         ok = cudaMalloc((void**) &d->slot_off, (size_t) hits_.n_slots * 8) == cudaSuccess &&
              basalt::core::device_copy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, cudaMemcpyHostToDevice) == cudaSuccess;
+    const size_t extra = bus ? mapped_experts::bytes : 0;
     if (ok)
-        ok = cudaMalloc((void**) &d->ptab0, (size_t) LE * 8) == cudaSuccess &&
-             cudaMemset(d->ptab0, 0, (size_t) LE * 8) == cudaSuccess &&
+        ok = cudaMalloc((void**) &d->ptab0, (size_t) LE * 8 + extra + (bus?sizeof(mapped_transfer::Batch):0)) == cudaSuccess &&
+             cudaMemset(d->ptab0, 0, (size_t) LE * 8 + extra) == cudaSuccess &&
              basalt::kernels::dec_moe_table_load(cs_);   // dm_sync's table puts on the window's stream
     if (ok && diagnostics().wait_stats)
         ok = cudaMalloc((void**) &d->wstat, kDmStatWords * 8) == cudaSuccess &&
@@ -150,7 +158,7 @@ bool Verifier::dm_init(std::string& err) {
     d->tags = d->wstat == nullptr;
     d->shadow0.assign((size_t) LE, INT32_MIN);
     d->shadow1.assign((size_t) LE, -1);
-    d->pin_stride = (size_t) LE * 24;   // [res0 | ptab0 | res1 | ptab1] per slot
+    d->pin_stride = (size_t) LE * 24 + extra;   // [res0 | ptab0 | res1 | ptab1 | optional aliases]
     if (cudaHostAlloc((void**) &d->pin, d->pin_stride * DecMoe::kPinSlots, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         d->pin = nullptr;
