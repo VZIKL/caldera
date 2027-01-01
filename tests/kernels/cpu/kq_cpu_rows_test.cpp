@@ -1,4 +1,4 @@
-// tests/kernels/cpu/kq_cpu_rows_test.cpp - bit-exact parity and microbenchmark for AVX2 multi-token
+// tests/kernels/cpu/kq_cpu_rows_test.cpp - bit-exact parity and microbenchmark for AVX2 and AVX-512 VNNI
 // K-quant (Q2_K..Q6_K), Q5_0, Q5_1, and Q8_0 expert row kernels against ggml-cpu's single-token vec_dot.
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -188,9 +188,9 @@ int test_rows_type(ggml_type type, int rows, int cols, uint32_t seed) {
         }
     }
 
-    if (cols == 2304) {
-        std::printf("  %-6s cols=%d: bit-exact vs ggml (0 diffs, width+position invariant); vs double ref max_abs=%.3e max_rel=%.3e\n",
-                    ggml_type_name(type), cols, max_abs, max_rel);
+    if (!failures && (cols == 2304 || rows >= 512)) {
+        std::printf("  %-6s rows=%d cols=%d: bit-exact vs ggml (0 diffs, width+position invariant); vs double ref max_abs=%.3e max_rel=%.3e\n",
+                    ggml_type_name(type), rows, cols, max_abs, max_rel);
     }
     return failures;
 }
@@ -322,7 +322,7 @@ int test_native_dispatch(ggml_type gu_type, ggml_type up_type, ggml_type d_type,
 void run_bench() {
     const int rows = 1024;
     const int cols = 5120;
-    std::printf("\n=== AVX2 Multi-Token K-Quant / Q5_0 / Q5_1 / Q8_0 Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
+    std::printf("\n=== Multi-Token K-Quant / Q5_0 / Q5_1 / Q8_0 Microbench (rows=%d, cols=%d, 1 thread, median of 5) ===\n",
                 rows, cols);
     std::printf("%-8s %4s %10s %10s %10s %8s\n", "Format", "nt", "ggml_us", "kq256_us", "kq_GB/s", "speedup");
     const ggml_type types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
@@ -377,6 +377,7 @@ int main(int argc, char** argv) {
         std::printf("kq_cpu_rows_test: AVX2 not present, skipped\n");
         return 77;
     }
+    std::printf("Q5_K/Q6_K rows: %s\n", cpu_avx512_ok() ? "AVX-512 VNNI" : "AVX2");
     int failures = 0;
     const ggml_type types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
                                GGML_TYPE_Q6_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0};

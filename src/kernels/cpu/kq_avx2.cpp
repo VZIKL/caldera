@@ -1,4 +1,4 @@
-// src/kernels/cpu/kq_avx2.cpp - AVX-2 multi-token dot products for K-quant (Q2_K..Q6_K), Q5_0, Q5_1, and Q8_0 expert
+// src/kernels/cpu/kq_avx2.cpp - AVX2 and AVX-512 VNNI dot products for K-quant (Q2_K..Q6_K), Q5_0, Q5_1, and Q8_0 expert
 // rows, BIT-EXACT against ggml-cpu's own dot products.
 //
 // For Q2_K..Q6_K, ggml-cpu runs the same AVX2 integer chain in both its AVX2 and AVX-512 objects; moving the token
@@ -629,6 +629,7 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
 void kq256_rows_vnni(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                      float* const* out, int r0, int r1) {
 #endif
+    static_assert(MAXT == 8, "Update the row dispatch for a different token group size");
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         switch (m) {
