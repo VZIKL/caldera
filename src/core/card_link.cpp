@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include "basalt/gpu/runtime.hpp"
@@ -43,40 +44,29 @@ double probe_h2d_gbps(std::string* samples) {
     constexpr int kBursts = 4;
     void* h = nullptr;
     void* d = nullptr;
-    if (cudaMallocHost(&h, kBytes) != cudaSuccess) return -1.0;
-    if (cudaMalloc(&d, kBytes) != cudaSuccess) {
-        cudaFreeHost(h);
-        return -1.0;
-    }
-    std::memset(h, 0, kBytes);   // fault the pages in before timing
-    float ms[kBursts] = {};
-    // the bursts run back to back on the stream, an event between each two
-    cudaEvent_t ev[kBursts + 1];
-    int n_ev = 0;
-    while (n_ev <= kBursts && cudaEventCreate(&ev[n_ev]) == cudaSuccess) ++n_ev;
-    bool ok = n_ev == kBursts + 1;
-    bool queued = false;
-    if (ok) {
-        // warmup: context up, copy engine primed
-        if (cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice) == cudaSuccess) {
-            queued = true;
-        } else {
-            ok = false;
+    cudaStream_t stream = nullptr;
+    bool ok = cudaMallocHost(&h, kBytes) == cudaSuccess && cudaMalloc(&d, kBytes) == cudaSuccess &&
+              cudaStreamCreate(&stream) == cudaSuccess;
+    // HIP event intervals can miss the DMA time. Time each completed copy on the host instead.
+    using Clock = std::chrono::steady_clock;
+    double seconds[kBursts] = {};
+    if (ok) std::memset(h, 0, kBytes);
+    for (int b = -1; b < kBursts && ok; ++b) {   // first copy warms up the link
+        const auto start = Clock::now();
+        ok = cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+             cudaStreamSynchronize(stream) == cudaSuccess;
+        if (b >= 0) {
+            seconds[b] = std::chrono::duration<double>(Clock::now() - start).count();
+            if (seconds[b] <= 1e-5) ok = false;   // a 256 MiB burst within 10 us is not a usable timing
         }
-        if (ok) ok = cudaEventRecord(ev[0]) == cudaSuccess;
-        for (int b = 0; b < kBursts && ok; ++b) {
-            ok = cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
-                 cudaEventRecord(ev[b + 1]) == cudaSuccess;
-        }
-        if (ok) ok = cudaEventSynchronize(ev[kBursts]) == cudaSuccess;
-        for (int b = 0; b < kBursts && ok; ++b) ok = cudaEventElapsedTime(&ms[b], ev[b], ev[b + 1]) == cudaSuccess;
     }
-    if (queued && !ok) (void) cudaStreamSynchronize(nullptr);
-    for (int i = 0; i < n_ev; ++i) cudaEventDestroy(ev[i]);
+    if (stream) cudaStreamDestroy(stream);
+    if (d) cudaFree(d);
+    if (h) cudaFreeHost(h);
     double bw = -1.0;
     if (samples != nullptr) samples->clear();
     for (int b = 0; b < kBursts && ok; ++b) {
-        const double s = ms[b] > 0.01f ? (double) kBytes / (ms[b] * 1e-3) / 1e9 : -1.0;
+        const double s = (double) kBytes / seconds[b] / 1e9;
         bw = std::max(bw, s);
         if (samples != nullptr) {
             char buf[32];
@@ -85,8 +75,6 @@ double probe_h2d_gbps(std::string* samples) {
         }
     }
     if (!ok) (void) cudaGetLastError();
-    cudaFree(d);
-    cudaFreeHost(h);
     return bw;
 }
 
