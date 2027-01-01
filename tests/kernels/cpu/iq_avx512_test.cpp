@@ -330,6 +330,18 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // Distinct bytes and sums in every group expose lane swaps, including across block boundaries.
+        for (int n : {512, 2048}) {
+            std::vector<float> ramp(n);
+            for (int i = 0; i < n; ++i) ramp[i] = (float) ((i % 255) - 127);
+            std::vector<uint8_t> ref(ggml_row_size(GGML_TYPE_Q8_K, n)), got(ref.size(), 0xA5);
+            ggml_get_type_traits(GGML_TYPE_Q8_K)->from_float_ref(ramp.data(), ref.data(), n);
+            cpu::quantize_q8_K_avx512(ramp.data(), got.data(), n);
+            if (got != ref) {
+                std::printf("Q8_K avx512 packed bytes or group sums differ for n=%d\n", n);
+                ++bad;
+            }
+        }
         uint8_t blk[292];
         float zeros[256] = {};
         std::memset(blk, 0xA5, sizeof blk);

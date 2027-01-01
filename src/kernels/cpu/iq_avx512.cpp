@@ -573,6 +573,23 @@ void quantize_q8_K_avx512(const float* x, void* dst, int64_t k) {
         }
         const float iscale = -127.f / mx;
         const __m512 is = _mm512_set1_ps(iscale);
+        if (std::isfinite(iscale) && iscale != 0.f) {
+            // Packs interleave four groups per 128-bit lane. Sum before undoing that permutation.
+            const __m512i order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+            for (int j = 0; j < QK_K / 16; j += 4) {
+                auto quant = [&](int offset) { return _mm512_cvtps_epi32(_mm512_mul_ps(is, v[j + offset])); };
+                const auto q = _mm512_packs_epi16(_mm512_packs_epi32(quant(0), quant(1)),
+                                                  _mm512_packs_epi32(quant(2), quant(3)));
+                _mm512_storeu_si512(y[i].qs + 16 * j, _mm512_permutexvar_epi32(order, q));
+                const auto sums = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_set1_epi8(1), q);
+                const auto pairs = _mm256_add_epi32(_mm512_castsi512_si256(sums), _mm512_extracti64x4_epi64(sums, 1));
+                const auto totals = _mm_add_epi32(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256(pairs, 1));
+                _mm_storel_epi64((__m128i*) (y[i].bsums + j), _mm_cvtepi32_epi16(totals));
+            }
+            y[i].d = 1 / iscale;
+            continue;
+        }
+        // Preserve the original conversion for infinite inputs and overflowing reciprocals.
         for (int j = 0; j < QK_K / 16; ++j) {
             const __m512i q = _mm512_min_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(is, v[j])), top);
             _mm_storeu_si128((__m128i*) (y[i].qs + 16 * j), _mm512_cvtepi32_epi8(q));
