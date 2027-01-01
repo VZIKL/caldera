@@ -1,4 +1,5 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
+#include "expert_l3.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
@@ -372,9 +373,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
     const auto c3 = std::chrono::steady_clock::now();
     // the pool takes at most kMaxSplitMulti jobs a batch
-    for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
-        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
-                                       std::min(ExpertPool::kMaxSplitMulti, njobs - j0), !d.prompt);
+    for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti) {
+        const auto& fmt = lay.fmt[(size_t) d.layers];
+        auto* jobs = d.jobs_multi.data() + j0;
+        const int count = std::min(ExpertPool::kMaxSplitMulti, njobs - j0);
+        if (!d.prompt && d.pool->groups() > 0 && models::qwen4exp::l3_kquant_layer(lay, d.layers)) {
+            // The split interface gives each L3 its own row queue, with stealing when a group finishes.
+            if (d.pool->start_split_multi_native(fmt, jobs, count)) d.pool->finish_split_multi_native();
+        } else {
+            d.pool->run_split_multi_native(fmt, jobs, count, !d.prompt);
+        }
+    }
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {
