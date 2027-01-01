@@ -39,7 +39,7 @@
 #include <array>
 #include <atomic>
 #if defined(BASALT_BACKEND_HIP)
-#include <thread>
+#include "basalt/models/qwen4exp/job_runner.hpp"
 #endif
 #include <chrono>
 #include <map>
@@ -748,7 +748,7 @@ private:
     // On Windows WDDM HIP, hipGraphLaunch on a 1,700+ node graph can block mid-submission waiting for
     // command-buffer space while Layer 0's wait_flag_ge kernel spins for serve_poll() on the host thread.
     // Launching the graph on a helper thread breaks the deadlock; run_end() and ~Verifier() join it.
-    std::thread hip_launch_thr_;
+    basalt::models::qwen4exp::engine_local::JobRunner hip_launch_thr_;
     std::atomic<int> hip_launch_err_{0};
     std::atomic<bool> hip_launch_done_{true};
 #endif

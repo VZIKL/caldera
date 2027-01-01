@@ -246,7 +246,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         const int g_dev = device_;
         const bool rec_post = (next_ == nullptr);
         const int n_vocab_i = (int) n_vocab_;
-        hip_launch_thr_ = std::thread([this, g_ex, g_cs, g_dev, rec_post, early_sample, probe, T, n_vocab_i,
+        hip_launch_thr_.run([this, g_ex, g_cs, g_dev, rec_post, early_sample, probe, T, n_vocab_i,
                                        sp_early, taps_fn = std::move(taps_fn)]() mutable {
             (void) cudaSetDevice(g_dev);
             const cudaError_t e = cudaGraphLaunch(g_ex, g_cs);
