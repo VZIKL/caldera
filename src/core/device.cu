@@ -222,10 +222,12 @@ double device_h2d_gbps(int ordinal) {
         cudaGetLastError();
         return 0;
     }
-    const double best = std::max(0.0, probe_h2d_gbps());
-    cudaGetLastError();
-    cudaSetDevice(prev);
-    return best;
+    const double best = probe_h2d_gbps();
+    if (cudaSetDevice(prev) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return std::max(0.0, best);
 }
 
 }  // namespace basalt::core

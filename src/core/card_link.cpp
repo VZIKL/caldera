@@ -55,7 +55,10 @@ double probe_h2d_gbps(std::string* samples) {
         const auto start = Clock::now();
         ok = cudaMemcpyAsync(d, h, kBytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
              cudaStreamSynchronize(stream) == cudaSuccess;
-        if (b >= 0) seconds[b] = std::chrono::duration<double>(Clock::now() - start).count();
+        if (b >= 0) {
+            seconds[b] = std::chrono::duration<double>(Clock::now() - start).count();
+            if (seconds[b] <= 1e-5) ok = false;   // a 256 MiB burst within 10 us is not a usable timing
+        }
     }
     if (stream) cudaStreamDestroy(stream);
     if (d) cudaFree(d);
@@ -63,7 +66,7 @@ double probe_h2d_gbps(std::string* samples) {
     double bw = -1.0;
     if (samples != nullptr) samples->clear();
     for (int b = 0; b < kBursts && ok; ++b) {
-        const double s = seconds[b] > 0 ? (double) kBytes / seconds[b] / 1e9 : -1.0;
+        const double s = (double) kBytes / seconds[b] / 1e9;
         bw = std::max(bw, s);
         if (samples != nullptr) {
             char buf[32];
