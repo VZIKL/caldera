@@ -3311,6 +3311,59 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 1)
 
+    def test_passage_guard_is_opt_in_and_continues_with_answer(self):
+        self.engine.THOUGHT = "0123456789abcdef" * 150
+        self.engine.ANSWER = "<b>again</b>" * 180
+        self.engine.max_context = 8192
+        for enabled in (False, True):
+            if enabled:
+                self.svc.thinking_loop_passages = True
+            code, b = self.openai(max_tokens=6800)
+            self.assertEqual(code, 200, b)
+            choice = b["choices"][0]
+            self.assertEqual(choice["finish_reason"], "stop")
+            self.assertEqual(choice["message"]["content"], self.engine.ANSWER)
+            self.assertEqual(choice["message"]["reasoning_content"].rstrip(), self.engine.THOUGHT[:512 if enabled else None])
+        self.assertEqual(len(self.engine.prompts), 3)
+
+    def test_passage_guard_streams_the_answer_after_a_late_loop(self):
+        self.svc.thinking_loop_passages = True
+        self.engine.THOUGHT = "".join(f"plan {i:04d}: " for i in range(120)) + ("0123456789" * 5 + "!") * 34
+        code, stream = self.openai(max_tokens=3700, stream=True)
+        self.assertEqual(code, 200, stream)
+        events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: {")]
+        deltas = [e["choices"][0]["delta"] for e in events if e.get("choices")]
+        self.assertEqual("".join(d.get("content", "") for d in deltas), self.engine.ANSWER)
+        thought = "".join(d.get("reasoning_content", "") for d in deltas)
+        self.assertEqual(thought.rstrip(), self.engine.THOUGHT[:2560])
+        self.assertIn("data: [DONE]", stream)
+
+    def test_passage_guard_waits_for_utf8_boundary(self):
+        self.svc.thinking_loop_passages = True
+        self.engine.THOUGHT = "反复推演" * 200
+        code, b = self.openai(max_tokens=3500)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"].rstrip(), self.engine.THOUGHT[:171])
+        self.assertEqual(msg["content"], self.engine.ANSWER)
+
+    def test_short_period_requires_a_full_exact_tail(self):
+        from serve.service import thinking_loop_reason
+        block = list(range(32))
+        self.assertFalse(thinking_loop_reason((block * 16)[1:]))
+        self.assertTrue(thinking_loop_reason([1000] + block * 16))
+        self.assertFalse(thinking_loop_reason(block * 15 + block[:-1] + [31 + 65536]))
+        self.assertFalse(thinking_loop_reason(list(range(33)) * 16))
+
+    def test_passage_coverage_ignores_old_and_twice_seen_spans(self):
+        from serve.service import repeated_thinking_tokens
+        block = list(range(512))
+        unique = list(range(1000, 2536))
+        self.assertEqual(repeated_thinking_tokens(block + unique + block), 0)
+        self.assertEqual(repeated_thinking_tokens(block * 2 + [i + 65536 for i in block]), 0)
+        self.assertEqual(repeated_thinking_tokens(block * 2 + unique + block), 512)
+        self.assertEqual(repeated_thinking_tokens(block * 4 + list(range(1000, 3048))), 0)
+
     def test_thinking_max_codeblocks_wraps_after_nth_block(self):
         self.svc.thinking_loop_tokens = 0
         self.svc.thinking_max_codeblocks = 3
