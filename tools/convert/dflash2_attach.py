@@ -201,7 +201,10 @@ def add_dflash2(a, source_record=None) -> None:
 
 def write_draft_pack(folder: Path, out: Path, source_record) -> None:
     """--drafter DIR --out PACK: the same payload as --into without copying a 50GB target."""
-    from model_file import ModelFile, ModelWriter
+    from model_file import ModelFile
+    from model_sections import stage_pack, publish_pack
+    if out.exists():
+        die(f'{out} already exists')
     src, config = folder / 'model.safetensors', folder / 'config.json'
     if not src.is_file() or not config.is_file():
         die(f'{folder}: expected model.safetensors and config.json')
@@ -220,19 +223,20 @@ def write_draft_pack(folder: Path, out: Path, source_record) -> None:
             payload = tmp.name
         section = rec['section']
         meta = {'sources': [source_record(src)], section: rec}
-        try:
-            writer = ModelWriter(str(out), exclusive=True)
-        except FileExistsError:
-            die(f'{out} already exists')
+        partial, writer = stage_pack(out)
         try:
             writer.add_file(section, str(payload))
             writer.add_bytes('meta', json.dumps(meta, separators=(',', ':')).encode())
             writer.close()
-            m = ModelFile(str(out))
+            m = ModelFile(str(partial))
+            if section == 'dspine2' and m.sections[section][2].hex() != rec['sha256']:
+                die(f'{src}: section digest changed during conversion')
             if not m.verify(section) or not m.verify('meta'):
                 die('draft pack verification failed')
         except BaseException:
-            writer.f.close()
-            out.unlink()
+            with contextlib.suppress(OSError):
+                writer.f.close()
+            partial.unlink(missing_ok=True)
             raise
+        publish_pack(partial, out, force=False)
     print(f'done: {out}: {section}, {len(rec["tensors"])} tensors')
