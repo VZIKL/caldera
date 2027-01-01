@@ -327,13 +327,14 @@ class TimedEngine(ScriptEngine):
         finally:
             self.last = {"generated": n, "prompt_tokens": len(ids), "prompt_ms": 5.0, "decode_ms": ms_per * n,
                          "finish": "stop", "reused": 0, "windows": 4 if len(self.prompts) == 1 else 1,
-                         "drafts_offered": 16 if len(self.prompts) == 1 else 0, "drafts_accepted": 0}
+                         "drafts_offered": 22 if len(self.prompts) == 1 else 5,
+                         "drafts_accepted": 16 if len(self.prompts) == 1 else 3}
 
 
 class PassesRate(unittest.TestCase):
-    def test_a_request_in_two_passes_reports_both_passes_rate(self):
+    def run_two_passes(self, engine_type=TimedEngine):
         case = QwenCase
-        engine = TimedEngine(case, ANSWER)
+        engine = engine_type(case, ANSWER)
         svc = Service(engine, case.tok, case.template, dialect=case.dialect)
         httpd = serve(svc, port=0)
         self.addCleanup(httpd.server_close)
@@ -346,10 +347,27 @@ class PassesRate(unittest.TestCase):
             self.assertEqual(r.status, 200)
             timings = json.load(r)["timings"]
         self.assertEqual(len(engine.prompts), 2)
-        second = len(engine.prompts[1]) and engine.last["generated"]
+        return svc, engine.last["generated"], timings
+
+    def test_incomplete_counts_are_not_request_totals(self):
+        class PartialEngine(TimedEngine):
+            def generate(self, *args, **kwargs):
+                yield from super().generate(*args, **kwargs)
+                if len(self.prompts) == 1:
+                    self.last.pop("drafts_accepted")
+
+        svc, _, timings = self.run_two_passes(PartialEngine)
+        self.assertNotIn("draft_n", timings)
+        self.assertNotIn("draft_n_accepted", timings)
+        self.assertIsNone(svc.metrics()["requests"][0]["drafts_offered"])
+
+    def test_a_request_in_two_passes_reports_both_passes_rate(self):
+        svc, second, timings = self.run_two_passes()
         self.assertEqual(timings["decode_windows"], 5)
         self.assertEqual(timings["decode_window_tokens"], 20 + second)
+        self.assertEqual((timings["draft_n"], timings["draft_n_accepted"]), (27, 19))
         r = svc.metrics()["requests"][0]
+        self.assertEqual((r["drafts_offered"], r["drafts_accepted"]), (27, 19))
         # 20 tokens in 200 ms, then the rest at 1 ms each: every pass's tokens over every pass's time
         self.assertEqual(r["decode_tok_s"], round((20 + second) / ((200 + second) / 1000), 1))
         self.assertLess(r["decode_tok_s"], 1000)
