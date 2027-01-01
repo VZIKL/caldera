@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -306,6 +307,12 @@ int resident_plan(Context& context) {
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
         auto& pool = pool_store.emplace(cpu::PoolCount{plan.pool_workers, plan.pool_workers_low}, affinity);
+        if (basalt::core::exp_flag("qwen_l3") == 1 && !o.no_pool && !pool.is_hybrid()) {
+            if (pool.split_by_groups(basalt::platform::cpu_l3_groups()))
+                basalt::log::info("basalt generate", "expert pool: %d L3 groups for K-quant decode", pool.groups());
+            else
+                basalt::log::warn("basalt generate", "expert pool: L3 split unavailable, using the shared queue");
+        }
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
             basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",
