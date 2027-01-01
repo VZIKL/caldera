@@ -39,7 +39,7 @@
 #include <array>
 #include <atomic>
 #if defined(BASALT_BACKEND_HIP)
-#include <thread>
+#include "basalt/models/qwen4exp/job_runner.hpp"
 #endif
 #include <chrono>
 #include <map>
@@ -490,7 +490,7 @@ public:
     /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
     /// start there, beside the window's head.
     cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && !tail_on() ? df_taps_ev_ : nullptr; }
-    /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once), when that graph
+    /// `f` runs on the next solo graph's launch thread (the HIP helper for async launch), once, when that graph
     /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
@@ -745,10 +745,9 @@ private:
 #if defined(BASALT_BACKEND_HIP)
     // On Windows WDDM HIP, hipGraphLaunch on a 1,700+ node graph can block mid-submission waiting for
     // command-buffer space while Layer 0's wait_flag_ge kernel spins for serve_poll() on the host thread.
-    // Launching the graph on a helper thread breaks the deadlock; run_end() and ~Verifier() join it.
-    std::thread hip_launch_thr_;
-    std::atomic<int> hip_launch_err_{0};
-    std::atomic<bool> hip_launch_done_{true};
+    // Run submissions on a persistent helper; run_end() and ~Verifier() wait for the current job.
+    basalt::models::qwen4exp::engine_local::JobRunner hip_launch_thr_;
+    cudaError_t hip_launch_err_ = cudaSuccess;   // read only after finished() or join()
 #endif
     cudaGraphExec_t commit_exec_[2] = {};   // the commit by its form: every GDN layer, or the first with the later ones lazy (lazy_on)
     struct SoloGraphs {
