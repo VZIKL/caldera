@@ -43,6 +43,27 @@ __device__ __forceinline__ float mmvf_warp_sum(float value) {
 }
 
 
+// Strata's TSUM schedule, expressed with native shuffles and fixed-size halves for gfx11.
+template<int P, int Mask = 16>
+__device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
+    static_assert(P >= 1 && P <= 32 && !(P & (P-1)));
+    if constexpr (P == 1) {
+        float x = v[0];
+#pragma unroll
+        for (int i = Mask; i > 0; i >>= 1) x += __shfl_xor_sync(0xffffffffu, x, i);
+        return x;
+    } else {
+        constexpr int H = P / 2;
+        float next[H];
+#pragma unroll
+        for (int j = 0; j < H; ++j) {
+            float a = v[j], b = v[H+j];
+            next[j] = ((lane & Mask) ? b : a) + __shfl_xor_sync(0xffffffffu, (lane & Mask) ? a : b, Mask);
+        }
+        return mmvf_reduce_scatter<H, Mask/2>(next, lane);
+    }
+}
+
 // P (a power of two, at most 32) items a lane, each summed over the warp by mmvf_warp_sum's xor tree: the tree's first steps run
 // per item while the items outnumber the lanes' halves, then every step halves the items (each lane keeps one half, sends the
 // other to its xor partner, and adds what comes back), a shuffle an item instead of five.  Every sum adds the same two partial
@@ -54,17 +75,8 @@ __device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
     for (int off = 16; off >= P; off >>= 1)
 #pragma unroll
         for (int i = 0; i < P; ++i) a[i] += __shfl_xor_sync(0xffffffffu, a[i], off, 32);
-#pragma unroll
-    for (int half = P / 2; half >= 1; half >>= 1) {
-        const bool up = (lane & half) != 0;
-#pragma unroll
-        for (int i = 0; i < half; ++i) {
-            const float mine = up ? a[i + half] : a[i];
-            const float other = up ? a[i] : a[i + half];
-            a[i] = mine + __shfl_xor_sync(0xffffffffu, other, half, 32);
-        }
-    }
-    return a[0];
+    // Low-bit layout: masks >= P already ran above. x2048 instead starts at 16.
+    return mmvf_reduce_scatter<P, P / 2>(a, lane);
 }
 
 template <int BLOCK_SIZE>
@@ -169,29 +181,6 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
         const int r = t / NT, k = t % NT;
         if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = sum;
     }
-}
-
-// A warp's P values summed over its 32 lanes as a reduce-scatter: lane l ends with the total of value index (l >> (5 -
-// log2 P)), each total the same tree as the full butterfly of mmvf_warp_sum (pairs at lane distance 16, 8, 4, 2, 1, and
-// a + b is b + a), so the bits are those of P separate mmvf_warp_sums for a shuffle an item instead of five.
-template <int P>
-__device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
-    static_assert(P >= 1 && P <= 32 && (P & (P - 1)) == 0, "a power of two up to 32");
-    int o = 16;
-#pragma unroll
-    for (int m = P; m > 1; m >>= 1, o >>= 1) {
-        const bool upper = (lane & o) != 0;
-#pragma unroll
-        for (int i = 0; i < m / 2; ++i) {
-            const float send = upper ? v[i] : v[i + m / 2];
-            const float keep = upper ? v[i + m / 2] : v[i];
-            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
-        }
-    }
-    float x = v[0];
-#pragma unroll
-    for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
-    return x;
 }
 
 // bf16_f32_mmvf_multi_kernel<256, 8, *> for n_in == 2048 (four pairs a thread), bit for bit: a block keeps its tile's
@@ -464,6 +453,36 @@ bool is_gfx11() {
 #endif
 }
 
+// The same 256-lane MMVF reduction, omitting the 24 zero waves in the final shuffle.
+template<int NT>
+__global__ void router2048(const float2* __restrict__ x, const uint32_t* __restrict__ w,
+                           float* y, const uint32_t* __restrict__ gate, float* g, int n) {
+    int row = blockIdx.x, t = threadIdx.x, first = blockIdx.y * NT;
+    auto a = row == 256 ? gate : w + row * 1024;
+    float v[NT] = {};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int p = t + j * 256;
+        uint32_t b = a[p];
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            float2 in = x[min(first + k, n - 1) * 1024 + p];
+            v[k] = __fmaf_rn(f32_from_bf16(uint16_t(b)), in.x, v[k]);
+            v[k] = __fmaf_rn(f32_from_bf16(uint16_t(b >> 16)), in.y, v[k]);
+        }
+    }
+    float sum = mmvf_warp_scatter<NT>(v);
+    __shared__ float part[8][NT];
+    if ((t & 31) < NT) part[t / 32][t & 31] = sum;
+    __syncthreads();
+    if (t < NT && first + t < n) {
+        float x0 = (part[0][t] + part[4][t]) + (part[2][t] + part[6][t]);
+        float x1 = (part[1][t] + part[5][t]) + (part[3][t] + part[7][t]);
+        if (row == 256) g[first + t] = x0 + x1;
+        else y[(first + t) * 256 + row] = x0 + x1;
+    }
+}
+
 }  // namespace
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
@@ -562,11 +581,21 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
         (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
     const cudaStream_t st = (cudaStream_t) stream;
+    if (n_tok <= 8 && n0 == 256 && n1 == 1 && ldy0 == 256 && ldy1 == 1 && n_in == 2048 && ldx == 2048 &&
+        is_gfx11() && !(reinterpret_cast<uintptr_t>(w0) & 3u) && !(reinterpret_cast<uintptr_t>(w1) & 3u)) {
+        router2048<2><<<dim3(257,(n_tok+1)/2),256,0,st>>>((const float2*)x,(const uint32_t*)w0,y0,(const uint32_t*)w1,y1,n_tok);
+        const auto rc=cudaGetLastError();
+        if (rc!=cudaSuccess) throw std::runtime_error(std::string("router2048: ")+cudaGetErrorString(rc));
+        return;
+    }
     const int n_out = (int) (n0 + n1);
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     // one tile: as few rows a block as keep the launch to one wave; wider windows: the multi kernel's choice
     const int sms = sm_count();
-    const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 :
+    // On gfx1100 the six/seven-token BF16 draft pairs lose throughput at four rows per block.
+    const bool narrow_pair = is_gfx11() && n_in == 2048 && n0 == n1 &&
+        ((n_tok == 7 && n0 == 512) || (n_tok == 6 && n0 == 384));
+    const int rows = narrow_pair ? 1 : tiles >= 4 ? 4 : tiles > 1 ? 2 :
         (is_gfx11() ? (n_out <= 3 * sms ? 1 : n_out <= 6 * sms ? 2 : 4)
                     : (n_out <= sms ? 1 : n_out <= 2 * sms ? 2 : 4));
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
