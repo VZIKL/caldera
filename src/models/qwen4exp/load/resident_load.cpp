@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
@@ -109,7 +110,10 @@ int resident_load(Context& context) {
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
         if (o.serve) basalt::platform::stop_memory_watchdog();
-        bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
+        // Keep extra GPU slots backed in RAM to skip eviction copies, within the existing headroom and spare budget.
+        const bool mirror = adapt_fast_on && o.serve && o.drafter == "dspine2" && gpu_only.empty() &&
+                            basalt::core::exp_flag("qwen_mirror") == 1;
+        bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, mirror ? 0 : lend_from,
                                                      resident_headroom, o.resident_budget, &rank);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
