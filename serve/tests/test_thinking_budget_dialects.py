@@ -361,6 +361,30 @@ class PassesRate(unittest.TestCase):
         self.assertNotIn("draft_n_accepted", timings)
         self.assertIsNone(svc.metrics()["requests"][0]["drafts_offered"])
 
+    def test_missing_first_done_does_not_publish_answer_only_counts(self):
+        class NoFirstDone(TimedEngine):
+            def generate(self, *args, **kwargs):
+                if not self.prompts:
+                    yield from ScriptEngine.generate(self, *args, **kwargs)
+                else:
+                    yield from super().generate(*args, **kwargs)
+
+        _, _, timings = self.run_two_passes(NoFirstDone)
+        self.assertNotIn("draft_n", timings)
+        self.assertNotIn("draft_n_accepted", timings)
+
+    def test_zero_drafts_without_windows_are_known(self):
+        class NoDrafts(TimedEngine):
+            def generate(self, *args, **kwargs):
+                try:
+                    yield from super().generate(*args, **kwargs)
+                finally:
+                    self.last.update(drafts_offered=0, drafts_accepted=0, windows=0)
+
+        _, _, timings = self.run_two_passes(NoDrafts)
+        self.assertNotIn("decode_windows", timings)
+        self.assertEqual((timings["draft_n"], timings["draft_n_accepted"]), (0, 0))
+
     def test_a_request_in_two_passes_reports_both_passes_rate(self):
         svc, second, timings = self.run_two_passes()
         self.assertEqual(timings["decode_windows"], 5)

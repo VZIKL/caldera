@@ -41,11 +41,11 @@ def repeated_thinking_tokens(ids: list[int]) -> int:
     width = 32
     # Pack once: byte slices preserve full token IDs without allocating thousands of Python tuples.
     buf = struct.pack(f"<{len(ids)}I", *ids)
-    grams = [buf[4*i:4*(i + width)] for i in range(len(ids) - width + 1)]
+    grams = [buf[4 * i:4 * (i + width)] for i in range(len(ids) - width + 1)]
     counts = collections.Counter(grams)
     covered = 0
     end = max(0, len(ids) - 2048)
-    for i in range(end, len(grams)):
+    for i in range(max(0, end - width + 1), len(grams)):  # include spans crossing the window start
         if counts[grams[i]] >= 3:
             covered += i + width - max(i, end)
             end = i + width
@@ -319,7 +319,7 @@ class Service:
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
-        self.thinking_loop_passages = False             # only scan repeated passages when explicitly enabled
+        self.thinking_loop_passages = False              # only scan repeated passages when explicitly enabled
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
@@ -2237,6 +2237,8 @@ class Service:
                                     offered += run_last["drafts_offered"]
                                     accepted += run_last["drafts_accepted"]
                                 counted_last = run_last
+                            elif n > n_pass0:  # generated tokens without a fresh DONE: no reliable request total
+                                drafts_known = False
                             if isinstance(run_last, dict) and run_last is not timed_last and run_last.get("decode_ms"):
                                 # a request that took several passes (a thinking budget closed, answer now) decoded in all
                                 # of them: its rate is every pass's tokens over every pass's time, not the last pass's

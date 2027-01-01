@@ -3355,6 +3355,11 @@ class ThinkingBudget(unittest.TestCase):
         self.assertFalse(thinking_loop_reason(block * 15 + block[:-1] + [31 + 65536]))
         self.assertFalse(thinking_loop_reason(list(range(33)) * 16))
 
+    def test_passage_coverage_clips_a_span_at_the_window_start(self):
+        from serve.service import repeated_thinking_tokens
+        ids = list(range(32)) * 3 + list(range(1000, 3032))
+        self.assertEqual(repeated_thinking_tokens(ids), 16)
+
     def test_passage_coverage_ignores_old_and_twice_seen_spans(self):
         from serve.service import repeated_thinking_tokens
         block = list(range(512))
