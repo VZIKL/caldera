@@ -1815,7 +1815,9 @@ class Service:
         emb = getattr(self.embeddings, "path", None)
         # identity token: only a DONE line replaces engine.last, so a request without one records no stale figures
         engine_last0 = getattr(self.engine, "last", None)
-        counted_last = engine_last0                     # the `last` whose windows are in st: a pass without a DONE adds none
+        counted_last = engine_last0                     # one set of windows and drafts per distinct DONE
+        offered = accepted = 0
+        drafts_known = True
         timed_last = engine_last0                       # the `last` whose decode time is in st
         path = getattr(self.request_ctx, "path", None)   # the API path serving this request
         # parallel requests keep their own status and rate window; otherwise self.status / self.rate
@@ -2184,11 +2186,19 @@ class Service:
                         run_last = getattr(self.engine, "last", None)
                         with self.status_lock:
                             st["run_windows"] = st["run_tokens"] = 0
-                            if isinstance(run_last, dict) and run_last is not counted_last and run_last.get("windows"):
-                                # the pass's windows as the engine counted them over all its runs (solo and slot)
-                                st["windows"] = (st.get("windows") or 0) + run_last["windows"]
-                                st["window_tokens"] = (st.get("window_tokens") or 0) + n - n_pass0
+                            if isinstance(run_last, dict) and run_last is not counted_last:
+                                if run_last.get("windows"):
+                                    st["windows"] = (st.get("windows") or 0) + run_last["windows"]
+                                    st["window_tokens"] = (st.get("window_tokens") or 0) + n - n_pass0
+                                # The engine already combined solo and slot runs; combine thinking and answer passes here.
+                                if run_last.get("drafts_offered") is None or run_last.get("drafts_accepted") is None:
+                                    drafts_known = False
+                                else:
+                                    offered += run_last["drafts_offered"]
+                                    accepted += run_last["drafts_accepted"]
                                 counted_last = run_last
+                            elif n > n_pass0:  # generated tokens without a fresh DONE: no reliable request total
+                                drafts_known = False
                             if isinstance(run_last, dict) and run_last is not timed_last and run_last.get("decode_ms"):
                                 # a request that took several passes (a thinking budget closed, answer now) decoded in all
                                 # of them: its rate is every pass's tokens over every pass's time, not the last pass's
@@ -2356,6 +2366,12 @@ class Service:
                             # same object as before: no DONE arrived
                             last = dict(getattr(self.engine, "last", {}) or {}) \
                                 if getattr(self.engine, "last", None) is not engine_last0 else {}
+                            if counted_last is not engine_last0 and counted_last is getattr(self.engine, "last", None):
+                                if drafts_known:
+                                    last.update(drafts_offered=offered, drafts_accepted=accepted)
+                                else:
+                                    last.pop("drafts_offered", None)
+                                    last.pop("drafts_accepted", None)
                             if (st.get("passes") or 0) > 1 and last.get("decode_ms") is not None:
                                 last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
                             if reused0 is not None and last.get("reused") is not None:
