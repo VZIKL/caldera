@@ -1,6 +1,7 @@
 // src/models/qwen4exp/kernels/fused_gr.cu - see include/basalt/models/qwen4exp/kernels/fused_gr.hpp.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -44,7 +45,11 @@ static_assert(kShapeCount == 3, "each shape has its own copy of this file's code
 #undef Q4_SHAPE
 #define Q4_NS q4_a3b
 #define Q4_SHAPE kA3b
+#if defined(BASALT_QWEN4_GFX1100)
+#define Q4_A3B_GFX1100
+#endif
 #include "fused_gr_body.inc"
+#undef Q4_A3B_GFX1100
 #undef Q4_NS
 #undef Q4_SHAPE
 // the 2048-wide shape's matrices are the pack's FP8 rows (read by hc_fp8, NInfer's FP8 mix chain, one token at a time)

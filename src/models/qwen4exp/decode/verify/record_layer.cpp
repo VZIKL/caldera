@@ -34,6 +34,9 @@
 #include <exception>
 #include <string>
 
+namespace basalt::kernels::q4_a3b {
+bool hc_read_quantized(const FusedGrArgs*, int, float*, void*, void*);
+}
 namespace basalt::core {
 using namespace verify_detail;
 
@@ -121,7 +124,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         pending = false;
     }
-    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
+    bool hc0_quant = false, hc1_quant = false;
+    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, bool quantize) {
         std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
@@ -132,8 +136,17 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
         }
+#if defined(BASALT_QWEN4_GFX1100)
+        if (quantize && !v_.prof_on_ && !v_.batch_rec_ && v_.gs_nk0_ == 0 && !g.dense() && N == 2048 && HC == 4 &&
+            g.hc_lr == 256 && kernels::q4_a3b::hc_read_quantized(fa.data(), n, v_.xn_, cs, v_.xq_)) {
+            return true;
+        }
+#else
+        (void) quantize;
+#endif
         fused_gr_read_multi(fa.data(), n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+        return false;
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
@@ -256,7 +269,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             hc_fused_read(h, cs);
         } else {
-            gr_read_group(0, pending, v_.inj2_, v_.inj_);
+            hc0_quant = gr_read_group(0, pending, v_.inj2_, v_.inj_, true);
         }
     }
     stamp(l, 1);
@@ -299,9 +312,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (mid_ok) {
             // the middle ran in the mid chain
         } else if (!is_qsa_layer(g, l)) {
-            if (!gdn(l, v, read_q8, gs_split)) return false;
+            if (!gdn(l, v, read_q8 || hc0_quant, gs_split)) return false;
         } else {
-            if (!qsa(l, v, read_q8)) return false;
+            if (!qsa(l, v, read_q8 || hc0_quant)) return false;
         }
     } catch (const std::exception& e) {
         err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -313,7 +326,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         dec_moe_mix_wait(v_.dm_->m_w + 52, (uint32_t) (l - v_.lb_ + 1), cs);
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(l, 16);
-    bool routed = false;   // the fused read ran the router too
+    const bool routed = dec_hc && router_hc;
 #if defined(BASALT_BACKEND_HIP)
     const bool sh_fork = false;
 #else
@@ -336,6 +349,22 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // its three projections (gate and up side by side), and post's combine applies the gate
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
     sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
+    // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
+    // not where the shared expert's fused one-token kernel dots it
+    const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
+    const WeightRef* w_su = v.get("ffn_up_shexp.weight");
+    const WeightRef* w_sd = v.get("ffn_down_shexp.weight");
+    const bool sh_pair = !routed && router_multi && !sh_read && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
+                         ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
+                         !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
+                                                         (int) N, (int) g.n_ff));
+#if defined(BASALT_BACKEND_HIP)
+    const bool solo_top8 = dm && sh_pair && !sh_fork && !glue_on && !pk_ring && n >= 1 && n <= 8 &&
+        NE == 256 && K == 8 && N == 2048 && v_.route_prior_ == 0 && v_.route_tail_skip_ == 0 &&
+        v_.dm_->pdev < 0 && v_.dm_->xp.empty() && !v_.dm_->ptile && !v_.dm_->rq && !v_.dm_->warm;
+#else
+    const bool solo_top8 = false;
+#endif
     // On HIP at T == 1, the fused hc read quantizes mixed_ into xq_ in the same launch as the up mix,
     // eliminating the separate native_quantize_q8_1 launch inside shared_expert_multi.
 #if defined(BASALT_BACKEND_HIP)
@@ -363,7 +392,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                     h.gate_sh = v_.sh_g_;
                     h.xq_sh = v_.sh_xq_;
                 }
-                routed = true;
             }
             const WeightRef* next_norm = nullptr;
             if (l + 1 < g.n_layers) next_norm = LayerView(wt, l + 1).get("hc_attn_norm.weight");
@@ -375,7 +403,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             hc_fused_read(h, cs);
         } else {
-            gr_read_group(1, true, v_.inj_, v_.inj2_);
+            // xq_ is private shared-expert scratch; routing writes nat_xq_ in a separate arena slice.
+            const bool reuse = solo_top8 && n <= 4 && g.n_ff == 512 &&
+                w_sg->native_type == 8 && w_su->native_type == 8 && w_sd->native_type == 8 &&
+                v_.xq_ && v_.nat_xq_ && uintptr_t(v_.xq_) < uintptr_t(v_.nat_xq_) &&
+                uintptr_t(v_.nat_xq_) - uintptr_t(v_.xq_) >= native_q8_1_bytes(2048, n);
+            hc1_quant = gr_read_group(1, true, v_.inj_, v_.inj2_, reuse);
         }
     }
     if (g.dense()) return dense_ffn(l, v);   // the feed-forward is a gated MLP: no router, experts or side branch
@@ -388,15 +421,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
-    // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
-    // not where the shared expert's fused one-token kernel dots it
-    const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
-    const WeightRef* w_su = v.get("ffn_up_shexp.weight");
-    const WeightRef* w_sd = v.get("ffn_down_shexp.weight");
-    const bool sh_pair = !routed && router_multi && !sh_read && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
-                         ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
-                         !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
-                                                         (int) N, (int) g.n_ff));
     bool nat_q8_done = false;
     if (routed) {
     } else if (router_multi) {
@@ -452,7 +476,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
 #else
                 native_router_plan(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, g.norm_topk, pa, cs);
 #endif
-            } else {
+            } else if (!solo_top8) {
                 native_router_multi(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, cs, g.norm_topk);
             }
         } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
@@ -520,6 +544,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.mode = 1;
             if (v_.tile_type(l) != 0) ra.xq = nullptr;   // tile layers read mixed_ directly; skip unused q8_1 rows
         }
+#if defined(BASALT_BACKEND_HIP)
+        if (solo_top8) {
+            try {
+                dec_moe_route_top8(ra, v_.logits_, v_.ids_, v_.w_, g.norm_topk, cs);
+            }
+            catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+        } else
+#endif
         if (!glue_on) dec_moe_route(ra, cs);
     } else if (route_planned) {
     } else if (v_.ar_on()) {
@@ -552,7 +584,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (!sh_fork && nat_q8_done && sh_pair && wsd->native_type == basalt::kernels::kNativeI8Row) {
             nsw.q8_1 = v_.nat_xq_;
             nsw.x_q8_ready = true;
-        } else if (ffn_hc_q8) {
+        } else if (ffn_hc_q8 || hc1_quant) {
             nsw.q8_1 = v_.xq_;
             nsw.x_q8_ready = true;
         } else {

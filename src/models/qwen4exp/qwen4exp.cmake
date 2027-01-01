@@ -222,6 +222,10 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/batching.cpp
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
   src/models/qwen4exp/conversation/conversation_state.cpp)
+if(_qwen4exp_gfx1100_srcs)
+  target_compile_definitions(model_qwen4exp_engine PRIVATE BASALT_QWEN4_GFX1100=1)
+  target_compile_definitions(model_qwen4exp_kernels PRIVATE BASALT_QWEN4_GFX1100=1)
+endif()
 target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_qwen4exp_kernels kernels_cpu window_gemm ${_gpu_runtime_target})
 

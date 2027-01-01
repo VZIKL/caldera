@@ -109,6 +109,62 @@ struct HipShQ81Block {
 };
 static_assert(sizeof(HipShQ81Block) == 36, "HipShQ81Block size");
 
+struct ShQ80 { __half d; int8_t qs[32]; };
+static_assert(sizeof(ShQ80) == 34);
+
+// One wave per output. Preserve the native MMVQ four-wave accumulation order:
+// 2048 inputs: four partials of two terms; 512 inputs: two nonempty partials.
+template<int T, bool Down>
+__global__ void __launch_bounds__(128) shared302(const HipShQ81Block* __restrict__ x,
+        const ShQ80* w0, const ShQ80* w1, float* y0, float* y1, const float* g) {
+    constexpr int blocks = Down ? 16 : 64, rows = Down ? 2048 : 512;
+    const int lane = threadIdx.x & 31, i = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int row = i % rows, k = 2 * (lane % 4);
+    auto w = (i < rows ? w0 : w1) + row * blocks;
+    auto y = i < rows ? y0 : y1;
+    float sum[T] = {};
+#pragma unroll
+    for (int h = 0; h < (Down ? 2 : 4); ++h) {
+        float part[T];
+#pragma unroll
+        for (int p = 0; p < (Down ? 1 : 2); ++p) {
+            int b = 32*p + 8*h + lane/4;
+            int wlo, whi;
+            __builtin_memcpy(&wlo, w[b].qs + 4*k, 4);
+            __builtin_memcpy(&whi, w[b].qs + 4*k + 4, 4);
+#pragma unroll
+            for (int j = 0; j < T; ++j) {
+                auto& a = x[j*blocks+b];
+                auto u = reinterpret_cast<const int*>(a.qs);
+                int dot = DP4A(wlo, u[k], 0);
+                dot = DP4A(whi, u[k+1], dot);
+                float d = __half2float(w[b].d) * __low2float(a.ds);
+                if (p) part[j] = fmaf(d, float(dot), part[j]);
+                else asm("v_mul_f32 %0, %1, %2" : "=v"(part[j]) : "v"(d), "v"(float(dot)));
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < T; ++j) sum[j] += part[j];
+    }
+#pragma unroll
+    for (int j = 0; j < T; ++j) {
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) sum[j] += __shfl_xor_sync(0xffffffff, sum[j], mask, 32);
+        if (!lane) y[j*rows+row] = Down ? sum[j] * __fdividef(1.f, 1.f + __expf(-g[j])) : sum[j];
+    }
+}
+
+template<int T>
+void shared_pair302(const NativeSharedWeights& nw, float* gate, float* up, float* out, const float* g, cudaStream_t s) {
+    auto x = static_cast<const HipShQ81Block*>(nw.q8_1);
+    shared302<T,false><<<256,128,0,s>>>(x, static_cast<const ShQ80*>(nw.gate_data), static_cast<const ShQ80*>(nw.up_data), gate, up, nullptr);
+    const auto err = cudaGetLastError();
+    if (err != cudaSuccess) throw std::runtime_error(std::string("shared Gate/Up: ") + cudaGetErrorString(err));
+    native_swiglu_quantize_q8_1(gate, up, nw.q8_1, 512, T, s);
+    shared302<T,true><<<512,128,0,s>>>(x, static_cast<const ShQ80*>(nw.down_data), nullptr, out, nullptr, g);
+}
+
+
 template<int NC>
 __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
         const int8_t* __restrict__ w, const float* __restrict__ scales,
@@ -802,6 +858,24 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     if (!nw.x_q8_ready) native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     const void* x_q8_1 = nw.q8_1;
 #if defined(BASALT_BACKEND_HIP)
+    if (!gate_inp_bf16 && !g_ready && g && out && gate && up && n_ff == 512 && n_embd == 2048 && n_tok <= 8 &&
+        nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8 &&
+        !((uintptr_t(nw.down_data) | uintptr_t(nw.gate_data) | uintptr_t(nw.up_data) | uintptr_t(x_q8_1) |
+           uintptr_t(gate) | uintptr_t(up) | uintptr_t(out) | uintptr_t(g)) & 3) && native_mmvq_multi_exact() && hip_shexp_is_gfx11()) {
+        switch (n_tok) {
+            case 1: shared_pair302<1>(nw, gate, up, out, g, cs); break;
+            case 2: shared_pair302<2>(nw, gate, up, out, g, cs); break;
+            case 3: shared_pair302<3>(nw, gate, up, out, g, cs); break;
+            case 4: shared_pair302<4>(nw, gate, up, out, g, cs); break;
+            case 5: shared_pair302<5>(nw, gate, up, out, g, cs); break;
+            case 6: shared_pair302<6>(nw, gate, up, out, g, cs); break;
+            case 7: shared_pair302<7>(nw, gate, up, out, g, cs); break;
+            case 8: shared_pair302<8>(nw, gate, up, out, g, cs); break;
+        }
+        auto err = cudaGetLastError();
+        if (err != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(err));
+        return;
+    }
     if (n_tok == 1 && gate_inp_bf16 == nullptr && g_ready == nullptr &&
         try_launch_hip_i8row_shexp_t1(nw, x_q8_1, gate, up, g, out, (int) n_embd, (int) n_ff, cs)) {
         const cudaError_t e = cudaGetLastError();

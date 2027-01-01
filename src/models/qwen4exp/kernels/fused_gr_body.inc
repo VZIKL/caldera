@@ -253,6 +253,60 @@ constexpr int UPM_BLOCKS = N / UPM_COLS;          // 160
 
 // `gr_up_kernel` for T tokens: each row of w_up read once; the T dots reduced by xor so every lane holds every
 // sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.
+#if defined(Q4_A3B_GFX1100)
+template <int COLS>
+__global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
+    pdl_wait();
+    __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
+    constexpr int cols = COLS ? COLS : UPM_COLS;
+    __shared__ float g[kFusedGrMaxT][HC][cols];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int T = m.T;
+    const int d0 = blockIdx.x * cols;
+    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    __syncthreads();
+    for (int r = warp; r < HC * cols; r += WARPS) {
+        const int c = r / cols, dd = r - c * cols, i = c * N + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+        const uint4 wa = gr_stream16(w4 + lane);
+        const uint4 wb = lane < LR / 8 - 32 ? gr_stream16(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
+        // the epilogue inputs of this lane's token, fetched while the dots run
+        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
+        bool apply = false;
+        if (lane < T) {
+            if constexpr (COLS) {
+                rv = m.xn[lane * D + i];
+            } else {
+                const FusedGrArgs& a = m.a[lane];
+                rv = a.R[i];
+                wn = a.w_norm[i];
+                rsc = a.rs[c];
+                apply = a.apply;
+                if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
+            }
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            if (k >= T) break;
+            float acc = dot8(wa, lo[k] + lane * 8);
+            if (lane < LR / 8 - 32) acc += dot8(wb, lo[k] + (32 + lane) * 8);
+            acc = warp_sum(acc);
+            if (lane == k) mine = acc;
+        }
+        if (lane < T) {
+            if (apply) {
+                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+                m.a[lane].R_out[i] = rv;
+            }
+            const float x = COLS ? rv : rv * wn * rsc;
+            g[lane][c][dd] = x * sigmoidf_(mine);
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < T * cols; i += THREADS) {
+        const int k = i / cols, col = i - k * cols;
+#else
 __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     pdl_wait();
     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
@@ -299,6 +353,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     __syncthreads();
     for (int i = t; i < T * UPM_COLS; i += THREADS) {
         const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+#endif
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) s += g[k][c][col];
@@ -330,6 +385,9 @@ constexpr int N_HTILES = D / H_TILE;                  // 8
 static_assert(N % H_TILE == 0, "a staged tile never straddles two streams");
 static_assert(H_TILE % 256 == 0, "a staged tile holds whole rounds of 32 chunks: the plain read's lane order");
 
+#if defined(Q4_A3B_GFX1100)
+template <bool STORE>
+#endif
 __global__ void __launch_bounds__(THREADS) gr_norm_split_kernel(GrMulti m) {
     pdl_wait();
     __shared__ float part[WARPS];
@@ -371,6 +429,12 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_kernel(GrMulti m) {
             const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
             r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
             r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+#if defined(Q4_A3B_GFX1100)
+        }
+        if (STORE && a.apply) {
+            a.R_out[i] = r.x; a.R_out[i + 1] = r.y;
+            a.R_out[i + 2] = r.z; a.R_out[i + 3] = r.w;
+#endif
         }
         const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
         const float px = r.x * g.x, py = r.y * g.y, pz = r.z * g.z, pw = r.w * g.w;
@@ -632,8 +696,70 @@ int down_chunk(bool staged, int* tile_out) {
     return staged ? chunk_staged[dev] : chunk[dev];
 }
 
+#if defined(Q4_A3B_GFX1100)
+#include "fused_gr_a3b.cuh"
+#endif
 // The multi read as `variant` (kHcPlain, kHcSplit or kHcStaged): the norm, the down projection in launches of as
 // many tokens as fit the card, the up projection; the profile's stamps after the norm and after the down projection.
+#if defined(Q4_A3B_GFX1100)
+void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0, Block251* q = nullptr) {
+    const int n_tok = m.T;
+    const bool reuse = variant == kHcStaged && N == 2048 && LR == 256;
+    if (reuse) launch_pdl(gr_norm_split_kernel<true>, dim3((unsigned) n_tok, HC), dim3(THREADS), 0, st, m);
+    else if (variant >= kHcSplit) launch_pdl(gr_norm_split_kernel<false>, dim3((unsigned) n_tok, HC), dim3(THREADS), 0, st, m);
+    else launch_pdl(gr_norm_multi_kernel, dim3((unsigned) n_tok), dim3(THREADS), 0, st, m);
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+    const bool staged = variant >= kHcStaged;
+    if (reuse) {
+        launch_pdl(gr_down_direct_kernel, dim3(LR / 4 + (m.a[0].w_inject != nullptr), n_tok), dim3(128), 0, st, m);
+    } else {
+        int tv = N;
+        const int chunk_tok = down_chunk(staged, &tv);
+        const size_t per_tok = (staged ? (size_t) 2 * H_TILE : (size_t) tv) * sizeof(float);
+        for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
+            const int ct = n_tok - c0 < chunk_tok ? n_tok - c0 : chunk_tok;
+            GrMulti c{};
+            if (ct == n_tok) {
+                c = m;
+            } else {
+                c.xn = m.xn + (size_t) c0 * D;
+                c.T = ct;
+                for (int k = 0; k < ct; ++k) c.a[k] = m.a[c0 + k];
+            }
+            const size_t smem = (size_t) ct * per_tok;
+            const dim3 dg(DOWN_BLOCKS + 1), db(THREADS);
+            if (staged) {
+                launch_staged<kFusedGrMaxT>(3, c, dg, smem, st);   // three weight tiles in flight per warp
+            } else {
+                launch_pdl(gr_down_multi_kernel<N>, dg, db, smem, st, c);
+            }
+        }
+    }
+    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+    if (q) {
+        switch (n_tok) {
+            case 1: up251<1,512><<<64,512,0,st>>>(m,q); return;
+            case 2: up251<2,512><<<64,512,0,st>>>(m,q); return;
+            case 3: up251<3,512><<<64,512,0,st>>>(m,q); return;
+            case 4: up251<4,512><<<64,512,0,st>>>(m,q); return;
+            case 5: up251<5,512><<<64,512,0,st>>>(m,q); return;
+            case 6: up251<6,512><<<64,512,0,st>>>(m,q); return;
+            case 7: up251<7,512><<<64,512,0,st>>>(m,q); return;
+            case 8: up251<8,512><<<64,512,0,st>>>(m,q); return;
+            default: std::abort();
+        }
+    }
+    if (reuse && n_tok == 1) launch_pdl(gr_tile_kernel<1>, dim3(N / 8), dim3(THREADS), 0, st, m);
+    else if (reuse && n_tok == 2) launch_pdl(gr_tile_kernel<2>, dim3(N / 8), dim3(THREADS), 0, st, m);
+    else if (reuse && n_tok == 3) launch_pdl(gr_tile_kernel<3>, dim3(N / 8), dim3(THREADS), 0, st, m);
+    else if (reuse && n_tok == 4) launch_pdl(gr_tile_kernel<4>, dim3(N / 8), dim3(THREADS), 0, st, m);
+    else if (reuse && n_tok == 5) launch_pdl(gr_tile_kernel<5>, dim3(N / 8), dim3(THREADS), 0, st, m);
+    else if (reuse && n_tok == 6) launch_pdl(gr_tile_kernel<6>, dim3(N / 8), dim3(THREADS), 0, st, m);
+    else if (reuse && n_tok == 7) launch_pdl(gr_tile_kernel<7>, dim3(N / 8), dim3(THREADS), 0, st, m);
+    else if (reuse && n_tok == 8) launch_pdl(gr_tile_kernel<8>, dim3(N / 8), dim3(THREADS), 0, st, m);
+    else if (reuse) launch_pdl(gr_up_multi_kernel<8>, dim3(N / 8), dim3(THREADS), 0, st, m);
+    else launch_pdl(gr_up_multi_kernel<0>, dim3(UPM_BLOCKS), dim3(THREADS), 0, st, m);
+#else
 void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
     const int n_tok = m.T;
     if (variant >= kHcSplit) launch_pdl(gr_norm_split_kernel, dim3((unsigned) n_tok, HC), dim3(THREADS), 0, st, m);
@@ -663,6 +789,7 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
     launch_pdl(gr_up_multi_kernel, dim3(UPM_BLOCKS), dim3(THREADS), 0, st, m);
+#endif
 }
 
 
@@ -674,6 +801,35 @@ std::atomic<int> g_variant[64];
 
 }  // namespace
 
+#if defined(Q4_A3B_GFX1100)
+
+bool hc_read_quantized(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, void* q) {
+    if (!a || !xn_scratch || !q || (uintptr_t(q) & 3) || n_tok < 1 || n_tok > 8 || n_tok > kFusedGrMaxT ||
+        shape_index() != kA3bShape || !a[0].w_down || hc_fp8_mix_has(a[0].w_down) || hc8_enabled() || hc8_only() ||
+        fused_gr_variant() != kHcStaged) return false;
+    GrMulti m;
+    for (int t = 0; t < n_tok; ++t) {
+        m.a[t] = a[t];
+        const FusedGrArgs& x = a[t];
+        if (!x.R || !x.w_norm || !x.w_down || !x.w_up || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
+            (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+            x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm) {
+            basalt::log::error("basalt", "fused_gr_read_multi: invalid arguments for token %d", t);
+            std::exit(1);
+        }
+    }
+    m.xn = xn_scratch; m.T = n_tok;
+    launch_multi(m, kHcStaged, (cudaStream_t) stream, nullptr, 0, (Block251*) q);
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt hc", "hc_read_quantized: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    static const bool once = [] { basalt::log::info("basalt hc", "hc_read_quantized HC0 fused512 recording"); return true; }();
+    (void) once;
+    return true;
+}
+#endif
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
@@ -904,7 +1060,11 @@ void fused_gr_check() {
     static const char* const what[4] = {
         "", "the plain read (the norm per token, the down projection on 41 blocks)",
         "split (the norm per token and stream, then the plain read's down projection)",
+#if defined(Q4_A3B_GFX1100)
+        "BF16 direct combined (per token)"};
+#else
         "staged (the norm per token and stream, the down projection's activations staged ahead by cp.async)"};
+#endif
     basalt::log::info("basalt hc", "CUDA%d: the hyper-connection read runs as %s%s", dev, what[use],
                  use >= kHcSplit ? "; checked bit for bit against the plain read on this card" : "");
 }
