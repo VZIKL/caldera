@@ -117,6 +117,7 @@ struct ModelSources {
     FileRange dense, dense_index, experts, experts_layout, hc8;
     FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
     FileRange dflash2;   ///< a block drafter's safetensors, stored whole (meta.dflash2 maps it)
+    FileRange dspine2;
     FileRange dmtp;      ///< the DMTP block drafter's safetensors, stored whole (meta.dmtp maps it)
     /// The vision projector GGUF (`vision/mmproj`), opened in place by the image encoders.
     FileRange vision;
