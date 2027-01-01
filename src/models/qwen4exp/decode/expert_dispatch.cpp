@@ -1,5 +1,5 @@
-#include "basalt/ggml/ggml.h"
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
+#include "expert_l3.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
@@ -408,8 +408,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const auto& fmt = lay.fmt[(size_t) d.layers];
         auto* jobs = d.jobs_multi.data() + j0;
         const int count = std::min(ExpertPool::kMaxSplitMulti, njobs - j0);
-        if (!d.prompt && d.pool->groups() > 0 && !per_exp && fmt.d_type == GGML_TYPE_Q6_K &&
-            (fmt.gu_type == GGML_TYPE_Q5_K || fmt.gu_type == GGML_TYPE_Q6_K)) {
+        if (!d.prompt && d.pool->groups() > 0 && models::qwen4exp::l3_kquant_layer(lay, d.layers)) {
             // The split interface gives each L3 its own row queue, with stealing when a group finishes.
             const bool pending=d.pool->start_split_multi_native(fmt,jobs,count);
             const bool ok=finish_gu(fmt);

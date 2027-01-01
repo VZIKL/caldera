@@ -4,6 +4,7 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "../decode/expert_l3.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 
@@ -306,13 +307,10 @@ int resident_plan(Context& context) {
             if (o.serve) { std::printf("%s\n", line.c_str()); std::fflush(stdout); }
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
-        auto& pool = pool_store.emplace(cpu::PoolCount{plan.pool_workers, plan.pool_workers_low}, affinity);
-        if (basalt::core::exp_flag("qwen_l3") == 1 && !o.no_pool && !pool.is_hybrid()) {
-            if (pool.split_by_groups(basalt::platform::cpu_l3_groups()))
-                basalt::log::info("basalt generate", "expert pool: %d L3 groups for K-quant decode", pool.groups());
-            else
-                basalt::log::warn("basalt generate", "expert pool: L3 split unavailable, using the shared queue");
-        }
+        const cpu::PoolCount workers{plan.pool_workers, plan.pool_workers_low};
+        pool_store.emplace(workers, affinity);
+        if (!o.no_pool && basalt::core::exp_flag("qwen_l3") == 1) try_l3_split(pool_store, workers, ex_lay);
+        auto& pool = *pool_store;
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
             basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",
